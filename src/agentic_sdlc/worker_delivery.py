@@ -13,14 +13,26 @@ from pathlib import Path
 from .artifact import ArtifactError, create_manifest, verify_manifest, write_manifest
 from .codex_subscription import run_subscription
 from .executors import ExecutorProfile
-from .git_diff import resolve_commit
-from .trusted_git import trusted_git
+from .trusted_git import strict_trusted_git
 
 
-def _git(cwd: Path, args: list[str], *, output=None) -> None:
+def _git(
+    cwd: Path,
+    args: list[str],
+    *,
+    output=None,
+    capture: bool = False,
+    index: Path | None = None,
+) -> bytes:
     # Never load worker-controlled git configuration, hooks or filter commands when
     # reading the final working tree. Use only the private index and object store.
-    command = [trusted_git(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    command = [
+        strict_trusted_git(),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]
     env = {
         "PATH": "/usr/bin:/bin",
         "LC_ALL": "C",
@@ -31,30 +43,37 @@ def _git(cwd: Path, args: list[str], *, output=None) -> None:
         "GIT_ALLOW_PROTOCOL": "file",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     try:
-        subprocess.run(
+        result = subprocess.run(
             command + args,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=output or subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else output or subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=120,
             check=True,
         )
     except subprocess.SubprocessError as exc:
         raise ArtifactError("Git could not prepare or collect the proposed change") from exc
+    return result.stdout or b""
 
 
 def _capture(directory: Path, checkout: Path, base: str, output: Path) -> None:
     options = [f"--git-dir={directory / 'objects.git'}", f"--work-tree={checkout}"]
-    _git(directory, [*options, "read-tree", "--reset", base])
-    _git(directory, [*options, "add", "--all", "--", ":/"])
+    # Every attempt gets an independent index.  A killed Git child may leave its .lock, but that
+    # lock is confined to this disposable stage and can never poison a later resume.
+    index = output.with_name(output.name + ".index")
+    _git(directory, [*options, "read-tree", "--reset", base], index=index)
+    _git(directory, [*options, "add", "--all", "--", ":/"], index=index)
     with output.open("wb") as stream:
         _git(
             directory,
             [*options, "diff", "--cached", "--binary", "--full-index", "--no-renames", base, "--"],
             output=stream,
+            index=index,
         )
 
 
@@ -89,7 +108,10 @@ def deliver_subscription(
         request = directory / "request.json"
         artifact = directory / "proposal"
         if not resume:
-            if resolve_commit(checkout, "HEAD") != base:
+            head = _git(
+                checkout, ["rev-parse", "--verify", "HEAD^{commit}"], capture=True
+            ).decode("ascii").strip()
+            if head != base:
                 raise ArtifactError("worker checkout does not start at the authorized base")
             stat = checkout.stat()
             write_manifest(
@@ -132,10 +154,16 @@ def deliver_subscription(
                 manifest = create_manifest(
                     patch, base_sha=base, repository=repository, request_number=issue
                 )
-                _git(directory, ["--git-dir=objects.git", "read-tree", base])
+                verification_index = Path(stage) / "verification.index"
+                _git(
+                    directory,
+                    ["--git-dir=objects.git", "read-tree", base],
+                    index=verification_index,
+                )
                 _git(
                     directory,
                     ["--git-dir=objects.git", "apply", "--cached", "--check", str(patch)],
+                    index=verification_index,
                 )
                 write_manifest(manifest, Path(stage) / "manifest.json")
                 Path(stage).rename(artifact)
