@@ -2180,6 +2180,24 @@ def _codex_subscription_run(args: argparse.Namespace) -> int:
     executor = next((item for item in executors if item.executor_id == args.executor_id), None)
     if executor is None:
         raise ExecutorError("executor ID not found in the supplied registry")
+    if args.command == "codex-subscription-deliver":
+        from .worker_delivery import deliver_subscription
+
+        if args.execute and not args.prompt_file:
+            raise ExecutorError("--execute requires --prompt-file")
+        result = deliver_subscription(
+            executor,
+            repository=args.repository,
+            issue=args.issue,
+            base=args.base,
+            worktree=Path(args.worktree),
+            run_dir=Path(args.run_dir),
+            prompt=Path(args.prompt_file).read_text(encoding="utf-8") if args.execute else "",
+            resume=args.resume,
+            timeout_seconds=args.timeout_seconds,
+        )
+        _write(result, args.output)
+        return 0
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
     parameters = {
         "worktree": Path(args.worktree),
@@ -4286,6 +4304,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subscription_run.add_argument("--output")
     subscription_run.set_defaults(handler=_codex_subscription_run)
+
+    delivery = commands.add_parser("codex-subscription-deliver")
+    delivery.add_argument("--executors", required=True)
+    delivery.add_argument("--executor-id", required=True)
+    delivery.add_argument("--worktree", required=True)
+    delivery.add_argument("--run-dir", required=True)
+    delivery.add_argument("--repository", required=True)
+    delivery.add_argument("--issue", type=int, required=True)
+    delivery.add_argument("--base", required=True)
+    delivery.add_argument("--prompt-file")
+    delivery.add_argument("--timeout-seconds", type=int, default=900)
+    delivery.add_argument("--output")
+    delivery_mode = delivery.add_mutually_exclusive_group(required=True)
+    delivery_mode.add_argument("--execute", action="store_true")
+    delivery_mode.add_argument("--resume", action="store_true")
+    delivery.set_defaults(handler=_codex_subscription_run)
 
     orchestrate = commands.add_parser("orchestrate")
     orchestrate.add_argument(

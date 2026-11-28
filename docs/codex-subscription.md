@@ -114,3 +114,32 @@ role before sharing a scheduler across projects.
 
 These references describe provider behavior. Executor availability and model
 access must be checked on the actual host and account.
+
+## Durable single-worker delivery
+
+On a trusted Linux execution host, the lease holder can run one approved implementation
+with `sdlcctl codex-subscription-deliver`. Use a dedicated clean checkout of the verified
+base and a private persistent run directory outside every worker-writable location
+(including temporary directories). Keep the directory on operator storage through review.
+The caller supplies the authorized repository, issue and base from the dispatch record.
+
+```sh
+sdlcctl codex-subscription-deliver --execute \
+  --executors /private/forge/executors.json --executor-id codex-personal \
+  --repository "$REPOSITORY" --issue "$ISSUE" --base "$BASE_SHA" \
+  --worktree "$CHECKOUT" --run-dir "$RUN_DIRECTORY" --prompt-file "$PROMPT"
+```
+
+A completed turn produces a binary-capable proposed patch and the existing Forge manifest
+under `proposal/`. The collector stages tracked and non-ignored files against a private
+Git index, checks that the patch applies to the supplied base, and atomically exposes the
+pair. The result is `awaiting-verification`. Pass the pair to the existing isolated
+verification, attestation and publisher stages with their normal lease and policy checks.
+Keep test, independent review, publication and deployment decisions with those stages.
+
+After interruption use the same arguments with `--resume` in place of `--execute`.
+The prompt file is optional on resume. Resume verifies the saved pair even if the checkout
+has gone. If the turn already completed and collection was interrupted, it can collect
+from the original checkout. Preserve that checkout until the proposal exists. An
+ambiguous worker state requires reconciliation. Repeated calls never launch a second
+worker for the same run directory. Separate run directories still require issue leases.
