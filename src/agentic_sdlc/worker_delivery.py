@@ -108,9 +108,11 @@ def deliver_subscription(
         request = directory / "request.json"
         artifact = directory / "proposal"
         if not resume:
-            head = _git(
-                checkout, ["rev-parse", "--verify", "HEAD^{commit}"], capture=True
-            ).decode("ascii").strip()
+            head = (
+                _git(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], capture=True)
+                .decode("ascii")
+                .strip()
+            )
             if head != base:
                 raise ArtifactError("worker checkout does not start at the authorized base")
             stat = checkout.stat()
