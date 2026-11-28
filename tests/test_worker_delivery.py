@@ -3,8 +3,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
 from agentic_sdlc.artifact import ArtifactError
 from agentic_sdlc.executors import AuthMode, ExecutionType, ExecutorProfile, TaskClass
