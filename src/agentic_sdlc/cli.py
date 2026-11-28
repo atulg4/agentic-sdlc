@@ -4882,6 +4882,9 @@ GATE_COMMANDS = frozenset(
         "orchestrate",
         "attest-completion",
         "attest-outcome",
+        # Delivery reads worker-controlled repository state and writes the durable proposal.
+        # Neither a local policy nor an executable override may choose its Git implementation.
+        "codex-subscription-deliver",
     }
 )
 
