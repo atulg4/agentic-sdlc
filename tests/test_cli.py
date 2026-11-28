@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -360,6 +362,219 @@ def test_route_executor_cli_selects_lowest_ecps_eligible_model(
     decision = json.loads(output.read_text(encoding="utf-8"))
     assert decision["selectedExecutorId"] == "deepseek-1"
     assert decision["policyVersion"] == "1.0.0"
+
+
+@pytest.mark.parametrize("execution_type", ["subscription-cloud", "subscription-runner"])
+@pytest.mark.parametrize("client_opt_in", [False, True])
+def test_codex_subscription_route_requires_explicit_client(
+    tmp_path: Path, policy_file: Path, capsys, execution_type, client_opt_in
+) -> None:
+    executors = tmp_path / "executors.json"
+    output = tmp_path / "route.json"
+    executors.write_text(
+        json.dumps(
+            [
+                {
+                    "executorId": "codex-account",
+                    "provider": "codex",
+                    "adapter": "codex-cli",
+                    "adapterVersion": "1.0.0",
+                    "executionType": execution_type,
+                    "authMode": "oauth",
+                    "model": "account-supported-model",
+                    "modelAlias": "codex",
+                    "taskClasses": ["implementation"],
+                    "capabilities": ["edit-code", "author-tests", "run-commands"],
+                    "maxRisk": "medium",
+                    "qualityLowerBound": 0.8,
+                    "shadowCostUsd": 1,
+                    "subscriptionMonthlyUsd": 200,
+                    "subscriptionCapacityRemaining": 10,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    arguments = [
+        "route-executor",
+        "--config",
+        str(policy_file),
+        "--mission-id",
+        "implementation-worker",
+        "--executors",
+        str(executors),
+        "--repository",
+        "example/project",
+        "--task-class",
+        "implementation",
+        "--budget-usd",
+        "5",
+        "--output",
+        str(output),
+    ]
+    if client_opt_in:
+        arguments.append("--codex-subscription-client")
+
+    result = main(arguments)
+
+    if client_opt_in:
+        assert result == 0
+        assert json.loads(output.read_text())["selectedExecutorId"] == "codex-account"
+    else:
+        assert result == 2
+        assert not output.exists()
+        captured = capsys.readouterr()
+        assert "supported authenticated Codex client" in captured.err
+        assert "--codex-subscription-client" in captured.err
+        assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "execution_type", "auth_mode"),
+    [
+        ("codex", "gpt-5", "direct-api", "api-key"),
+        ("anthropic", "claude-opus-5", "subscription-runner", "oauth"),
+    ],
+)
+def test_other_executor_routes_do_not_require_codex_client_opt_in(
+    tmp_path: Path, policy_file: Path, provider, model, execution_type, auth_mode
+) -> None:
+    executors = tmp_path / "executors.json"
+    output = tmp_path / "route.json"
+    executors.write_text(
+        json.dumps(
+            [
+                {
+                    "executorId": "existing-executor",
+                    "provider": provider,
+                    "adapter": "existing-adapter",
+                    "adapterVersion": "1.0.0",
+                    "executionType": execution_type,
+                    "authMode": auth_mode,
+                    "model": model,
+                    "taskClasses": ["implementation"],
+                    "capabilities": ["edit-code", "author-tests", "run-commands"],
+                    "maxRisk": "medium",
+                    "qualityLowerBound": 0.8,
+                    "shadowCostUsd": 1,
+                    "subscriptionMonthlyUsd": 200,
+                    "subscriptionCapacityRemaining": 10,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = main(
+        [
+            "route-executor",
+            "--config",
+            str(policy_file),
+            "--mission-id",
+            "implementation-worker",
+            "--executors",
+            str(executors),
+            "--repository",
+            "example/project",
+            "--task-class",
+            "implementation",
+            "--budget-usd",
+            "5",
+            "--output",
+            str(output),
+        ]
+    )
+    assert result == 0
+    assert json.loads(output.read_text())["selectedExecutorId"] == "existing-executor"
+
+
+@pytest.mark.parametrize(
+    ("execute", "status", "expected_code"),
+    [(False, "dry-run", 0), (True, "completed", 0), (True, "failed", 2)],
+)
+def test_codex_subscription_run_cli_requires_execute_and_passes_bounded_inputs(
+    tmp_path: Path, monkeypatch, capsys, execute, status, expected_code
+) -> None:
+    calls = []
+
+    def describe_run(executor, **kwargs):
+        calls.append(("describe", executor.executor_id, kwargs))
+        return {"status": status}
+
+    def run_subscription(executor, **kwargs):
+        calls.append(("execute", executor.executor_id, kwargs))
+        return {"status": status}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "agentic_sdlc.codex_subscription",
+        SimpleNamespace(describe_run=describe_run, run_subscription=run_subscription),
+    )
+    registry = tmp_path / "executors.json"
+    registry.write_text(
+        json.dumps(
+            [
+                {
+                    "executorId": "account-worker",
+                    "provider": "codex",
+                    "adapter": "codex-cli",
+                    "adapterVersion": "1.0.0",
+                    "executionType": "subscription-runner",
+                    "authMode": "oauth",
+                    "model": "account-model",
+                    "modelAlias": "codex",
+                    "taskClasses": ["implementation"],
+                    "capabilities": ["edit-code"],
+                    "shadowCostUsd": 1,
+                    "subscriptionMonthlyUsd": 200,
+                    "subscriptionCapacityRemaining": 1,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("Fix the café label", encoding="utf-8")
+    arguments = [
+        "codex-subscription-run",
+        "--executors",
+        str(registry),
+        "--executor-id",
+        "account-worker",
+        "--worktree",
+        str(tmp_path / "checkout"),
+        "--prompt-file",
+        str(prompt),
+        "--run-dir",
+        str(tmp_path / "run"),
+        "--timeout-seconds",
+        "45",
+        "--sandbox",
+        "workspace-write",
+    ]
+    if execute:
+        arguments.append("--execute")
+
+    assert main(arguments) == expected_code
+    method, executor_id, parameters = calls[0]
+    assert len(calls) == 1
+    assert method == ("execute" if execute else "describe")
+    assert executor_id == "account-worker"
+    assert parameters == {
+        "worktree": tmp_path / "checkout",
+        "run_dir": tmp_path / "run",
+        "timeout_seconds": 45,
+        "sandbox": "workspace-write",
+        **({"prompt": "Fix the café label"} if execute else {}),
+    }
+    assert json.loads(capsys.readouterr().out) == {"status": status}
+
+    calls.clear()
+    arguments[arguments.index("--executor-id") + 1] = "unknown-worker"
+    assert main(arguments) == 2
+    assert calls == []
+    captured = capsys.readouterr()
+    assert "executor ID not found" in captured.err
+    assert captured.out == ""
 
 
 def test_route_executor_cli_fails_closed_when_quality_floor_rejects_cheap_models(
@@ -2421,6 +2636,101 @@ def test_github_backlog_withholds_credentialed_urls_from_errors(tmp_path, capsys
     assert "withheld" in err
 
 
+def _dispatcher_checkpoints(path: Path) -> None:
+    from agentic_sdlc.checkpoints import SQLiteCheckpointStore
+    from agentic_sdlc.dispatcher import AutonomousIntakeDispatcher
+    from agentic_sdlc.models import WorkEvent, WorkKind
+    from agentic_sdlc.orchestration import Orchestrator
+
+    dispatcher = AutonomousIntakeDispatcher(Orchestrator(), checkpoints=SQLiteCheckpointStore(path))
+    for number, labels, timestamp in (
+        (1, ("forge-managed",), "2026-10-29T09:00:00Z"),
+        (2, ("forge-managed", "forge-paused"), "2026-10-29T09:10:00Z"),
+    ):
+        dispatcher.dispatch(
+            WorkEvent(
+                provider="github",
+                kind=WorkKind.ISSUE,
+                action="opened",
+                repository="example/alpha",
+                number=number,
+                title=f"Item {number}",
+                body="",
+                labels=labels,
+                actor="someone",
+                raw={},
+            ),
+            timestamp=timestamp,
+        )
+
+
+def test_dispatcher_status_cli_joins_heartbeat_with_lifecycle_buckets(tmp_path: Path) -> None:
+    checkpoints = tmp_path / "checkpoints.sqlite3"
+    ledger = tmp_path / "ledger.json"
+    event = tmp_path / "event.json"
+    output = tmp_path / "status.json"
+    _dispatcher_checkpoints(checkpoints)
+    plan = (
+        ("alpha", "github:example/alpha:issue:1", "intake", "intake"),
+        ("alpha", "github:example/alpha:issue:1", "triaged", "intake"),
+        ("beta", "github:example/beta:issue:9", "intake", "intake"),
+    )
+    for sequence, (project_id, unit, state, stage) in enumerate(plan):
+        event.write_text(
+            json.dumps(_event_document(sequence, state, stage, project_id=project_id, unit=unit)),
+            encoding="utf-8",
+        )
+        assert main(["record-event", "--ledger", str(ledger), "--event", str(event)]) == 0
+
+    argv = [
+        "dispatcher-status",
+        "--checkpoints",
+        str(checkpoints),
+        "--now",
+        "2026-10-29T09:40:00Z",
+        "--stale-after-seconds",
+        "3600",
+        "--ledger",
+        str(ledger),
+        "--project-id",
+        "alpha",
+        "--output",
+        str(output),
+    ]
+    assert main(argv) == 0
+
+    document = json.loads(output.read_text(encoding="utf-8"))
+    assert document["heartbeat"]["condition"] == "fresh"
+    assert document["heartbeat"]["ageSeconds"] == 1800
+    assert document["dispatcher"]["units"] == {"total": 1, "byState": {"triaged": 1}}
+    assert document["dispatcher"]["rejectedEvents"]["byState"] == {"blocked": 1}
+    assert document["lifecycle"]["workUnits"] == 1
+    assert document["lifecycle"]["queued"] == 1
+    assert document["lifecycle"]["unknownStates"] == []
+
+    assert main(argv) == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == document
+
+
+def test_dispatcher_status_cli_fails_closed(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    missing = tmp_path / "missing.sqlite3"
+    assert (
+        main(["dispatcher-status", "--checkpoints", str(missing), "--now", "2026-10-29T09:00:00Z"])
+        == 2
+    )
+    assert "not found" in capsys.readouterr().err
+    assert not missing.exists()
+
+    checkpoints = tmp_path / "checkpoints.sqlite3"
+    _dispatcher_checkpoints(checkpoints)
+    base = ["dispatcher-status", "--checkpoints", str(checkpoints)]
+    assert main([*base, "--now", "2026-10-29T09:00:00"]) == 2
+    assert "UTC offset" in capsys.readouterr().err
+    assert main([*base, "--now", "2026-10-29T09:00:00Z", "--stale-after-seconds", "0"]) == 2
+    assert main([*base, "--now", "2026-10-29T09:00:00Z", "--project-id", "alpha"]) == 2
+    assert "only with --ledger" in capsys.readouterr().err
+
+
 def _forecast_usage_ledger(tmp_path: Path) -> Path:
     ledger = tmp_path / "usage.json"
     record = tmp_path / "record.json"
@@ -2534,6 +2844,368 @@ def test_schedule_forecast_cli_fails_closed(
         == 2
     )
     assert "unregistered project" in capsys.readouterr().err
+
+
+def _outcome_document(
+    release_ref: str,
+    *,
+    project_id: str = "alpha",
+    result: str = "delivered",
+    task_class: str = "implementation",
+    **overrides: object,
+) -> dict:
+    document: dict = {
+        "schemaVersion": 1,
+        "outcomeId": f"outcome-{project_id}-{release_ref}",
+        "workUnit": {
+            "projectId": project_id,
+            "workUnitId": f"github:example/{project_id}:issue:1",
+            "changeRequestRef": f"example/{project_id}!12",
+        },
+        "intendedOutcome": "ledger-backed effectiveness scoring",
+        "deliveredCapability": "sdlcctl effectiveness-report",
+        "acceptanceCriteria": [{"text": "value metrics never fabricate", "met": True}],
+        "result": result,
+        "deploymentStatus": "verified",
+        "taskClass": task_class,
+        "firstPassVerification": True,
+        "firstPassReviewAccepted": True,
+        "repairRounds": 0,
+        "reverted": False,
+        "rolledBack": False,
+        "intakeAt": "2026-10-01T09:00:00Z",
+        "mergedAt": "2026-10-01T17:00:00Z",
+        "liveAt": "2026-10-02T09:00:00Z",
+        "recordedAt": "2026-10-02T09:00:00Z",
+        "provenance": {"source": "forge-ci", "releaseRef": release_ref},
+    }
+    document.update(overrides)
+    return document
+
+
+def _learning_document(statement: str, *, kind: str = "delay-cause") -> dict:
+    return {
+        "schemaVersion": 1,
+        "learningId": f"learning-{abs(hash(statement)) % 10**8}",
+        "kind": kind,
+        "statement": statement,
+        "cause": "no deterministic gate caught it before review",
+        "recommendedAdjustment": "add the check to the pre-review gate",
+        "projectId": "alpha",
+        "recordedAt": "2026-10-02T09:00:00Z",
+        "provenance": {"source": "effectiveness-review", "evidenceRefs": ["gate-report.json"]},
+    }
+
+
+def test_record_outcome_cli_completes_an_outcome_idempotently(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    registry = tmp_path / "projects.json"
+    output = tmp_path / "record.json"
+    registry.write_text(json.dumps(_registry_document()), encoding="utf-8")
+    command = ["record-outcome", "--outcomes", str(outcomes), "--registry", str(registry)]
+
+    outcome.write_text(
+        json.dumps(_outcome_document("v1", result="unknown", deploymentStatus="deploying")),
+        encoding="utf-8",
+    )
+    assert main([*command, "--outcome", str(outcome)]) == 0
+
+    outcome.write_text(json.dumps(_outcome_document("v1")), encoding="utf-8")
+    assert main([*command, "--outcome", str(outcome), "--output", str(output)]) == 0
+
+    # Replaying the same observation changes nothing.
+    before = outcomes.read_text(encoding="utf-8")
+    assert main([*command, "--outcome", str(outcome)]) == 0
+    assert outcomes.read_text(encoding="utf-8") == before
+
+    stored = json.loads(before)
+    assert len(stored["outcomes"]) == 1
+    assert stored["outcomes"][0]["result"] == "delivered"
+    assert stored["outcomes"][0]["deploymentStatus"] == "verified"
+    assert json.loads(output.read_text(encoding="utf-8"))["accepted"] is True
+
+
+def test_record_outcome_cli_fails_closed(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps(_registry_document()), encoding="utf-8")
+
+    outcome.write_text(json.dumps(_outcome_document("v1", project_id="gamma")), encoding="utf-8")
+    assert (
+        main(
+            [
+                "record-outcome",
+                "--outcomes",
+                str(outcomes),
+                "--registry",
+                str(registry),
+                "--outcome",
+                str(outcome),
+            ]
+        )
+        == 2
+    )
+    assert not outcomes.exists()
+
+    outcome.write_text(json.dumps(_outcome_document("v1", result="half")), encoding="utf-8")
+    assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 2
+
+
+def test_record_outcome_cli_refuses_to_rewrite_a_recorded_result(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    outcome.write_text(json.dumps(_outcome_document("v1")), encoding="utf-8")
+    assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 0
+
+    outcome.write_text(
+        json.dumps(_outcome_document("v1", result="not-delivered")), encoding="utf-8"
+    )
+    assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 2
+    stored = json.loads(outcomes.read_text(encoding="utf-8"))
+    assert stored["outcomes"][0]["result"] == "delivered"
+
+
+def test_record_learning_cli_is_append_only(tmp_path: Path) -> None:
+    learnings = tmp_path / "learnings.json"
+    learning = tmp_path / "learning.json"
+    document = _learning_document("review keeps flagging missing docstrings")
+    learning.write_text(json.dumps(document), encoding="utf-8")
+    command = ["record-learning", "--learnings", str(learnings), "--learning", str(learning)]
+
+    assert main(command) == 0
+    assert main(command) == 0
+    stored = json.loads(learnings.read_text(encoding="utf-8"))
+    assert len(stored["learnings"]) == 1
+    assert stored["advisory"] is True
+
+    # An in-place rewrite is refused; a revision must supersede it.
+    learning.write_text(json.dumps({**document, "cause": "a different cause"}), encoding="utf-8")
+    assert main(command) == 2
+
+    revision = _learning_document("a ruff docstring rule now covers it")
+    revision["supersedes"] = document["learningId"]
+    learning.write_text(json.dumps(revision), encoding="utf-8")
+    assert main(command) == 0
+    assert len(json.loads(learnings.read_text(encoding="utf-8"))["learnings"]) == 2
+
+
+def test_record_learning_cli_refuses_a_non_advisory_learning(tmp_path: Path) -> None:
+    learnings = tmp_path / "learnings.json"
+    learning = tmp_path / "learning.json"
+    document = _learning_document("routing should change")
+    document["advisory"] = False
+    learning.write_text(json.dumps(document), encoding="utf-8")
+
+    assert (
+        main(["record-learning", "--learnings", str(learnings), "--learning", str(learning)]) == 2
+    )
+
+
+def test_effectiveness_report_cli_scores_outcomes_against_usage(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    usage = tmp_path / "usage.json"
+    record = tmp_path / "record.json"
+    learnings = tmp_path / "learnings.json"
+    learning = tmp_path / "learning.json"
+    output = tmp_path / "report.json"
+
+    for release_ref, project_id, result in (
+        ("v1", "alpha", "delivered"),
+        ("v2", "alpha", "reverted"),
+        ("v3", "beta", "delivered"),
+    ):
+        extra = {"reverted": True} if result == "reverted" else {}
+        outcome.write_text(
+            json.dumps(
+                _outcome_document(release_ref, project_id=project_id, result=result, **extra)
+            ),
+            encoding="utf-8",
+        )
+        assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 0
+
+    actual = {
+        "tokens": {"input": 400000, "output": 100000, "cacheRead": 0, "cacheWrite": 0},
+        "monetary": {
+            "status": "payg",
+            "pricing": _pricing_document()["pricing"][0],
+            "paygEquivalentUsd": 13.5,
+            "billedUsd": 13.5,
+        },
+        "result": "completed",
+        "runtimeSeconds": 1800,
+    }
+    for run_id, project_id in (("run-1", "alpha"), ("run-2", "beta")):
+        current_usage = _usage_document(run_id, project_id=project_id, actual=actual)
+        current_usage["recordedAt"] = "2026-10-02T08:00:00Z"
+        record.write_text(json.dumps(current_usage), encoding="utf-8")
+        assert main(["record-usage", "--ledger", str(usage), "--record", str(record)]) == 0
+
+    # Historical outcome and usage must not leak into the requested report window.
+    outcome.write_text(
+        json.dumps(
+            _outcome_document(
+                "v0",
+                project_id="gamma",
+                recordedAt="2026-09-20T09:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 0
+    record.write_text(
+        json.dumps(_usage_document("run-old", project_id="gamma", actual=actual)),
+        encoding="utf-8",
+    )
+    assert main(["record-usage", "--ledger", str(usage), "--record", str(record)]) == 0
+
+    # Effort for a selected outcome remains part of its denominator even when
+    # the run happened before the delivery window.
+    record.write_text(
+        json.dumps(_usage_document("run-before-window", project_id="alpha", actual=actual)),
+        encoding="utf-8",
+    )
+    assert main(["record-usage", "--ledger", str(usage), "--record", str(record)]) == 0
+
+    learning.write_text(
+        json.dumps(_learning_document("waiting on a dependency dominated the delay")),
+        encoding="utf-8",
+    )
+    assert (
+        main(["record-learning", "--learnings", str(learnings), "--learning", str(learning)]) == 0
+    )
+
+    assert (
+        main(
+            [
+                "effectiveness-report",
+                "--outcomes",
+                str(outcomes),
+                "--usage",
+                str(usage),
+                "--learnings",
+                str(learnings),
+                "--window-start",
+                "2026-10-01T00:00:00Z",
+                "--window-end",
+                "2026-10-03T00:00:00Z",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    report = json.loads(output.read_text(encoding="utf-8"))
+
+    assert report["sampleCount"] == 3
+    assert report["value"]["inputs"]["usageRecords"] == 3
+    assert report["value"]["inputs"]["unobservedWorkUnits"] == 0
+    assert report["outcomes"]["accepted"] == 2
+    assert report["outcomes"]["byResult"]["reverted"] == 1
+    # Two accepted outcomes over 1.5 agent-hours, including alpha's
+    # pre-window run; filtering that run would overstate this ratio.
+    assert report["value"]["inputs"]["agentHours"] == 1.5
+    assert report["value"]["perAgentHour"]["value"] == 1.333333
+    assert report["value"]["perWallClockDay"]["value"] == 1.0
+    assert report["learnings"]["count"] == 1
+    assert report["learnings"]["advisory"] is True
+    assert set(report["byProject"]) == {"alpha", "beta"}
+    assert report["limitations"]
+
+    # A project scope narrows both the outcomes and the effort they are divided by.
+    assert (
+        main(
+            [
+                "effectiveness-report",
+                "--outcomes",
+                str(outcomes),
+                "--usage",
+                str(usage),
+                "--project-id",
+                "beta",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    scoped = json.loads(output.read_text(encoding="utf-8"))
+    assert scoped["sampleCount"] == 1
+    assert set(scoped["byProject"]) == {"beta"}
+    # No window was supplied this time, so wall-clock value is unknown, not zero.
+    assert scoped["value"]["perWallClockDay"]["status"] == "unknown"
+
+
+def test_effectiveness_report_cli_requires_both_window_bounds(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    outcome.write_text(json.dumps(_outcome_document("v1")), encoding="utf-8")
+    assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 0
+
+    assert (
+        main(
+            [
+                "effectiveness-report",
+                "--outcomes",
+                str(outcomes),
+                "--window-start",
+                "2026-10-01T00:00:00Z",
+            ]
+        )
+        == 2
+    )
+    assert main(["effectiveness-report", "--outcomes", str(tmp_path / "absent.json")]) == 2
+
+
+def test_compare_projects_cli_normalizes_for_task_class_mix(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.json"
+    outcome = tmp_path / "outcome.json"
+    output = tmp_path / "comparison.json"
+    plan = (
+        ("alpha-1", "alpha", "chore", "delivered"),
+        ("alpha-2", "alpha", "implementation", "not-delivered"),
+        ("beta-1", "beta", "chore", "delivered"),
+        ("beta-2", "beta", "chore", "delivered"),
+    )
+    for release_ref, project_id, task_class, result in plan:
+        outcome.write_text(
+            json.dumps(
+                _outcome_document(
+                    release_ref, project_id=project_id, task_class=task_class, result=result
+                )
+            ),
+            encoding="utf-8",
+        )
+        assert main(["record-outcome", "--outcomes", str(outcomes), "--outcome", str(outcome)]) == 0
+
+    assert main(["compare-projects", "--outcomes", str(outcomes), "--output", str(output)]) == 0
+    comparison = json.loads(output.read_text(encoding="utf-8"))
+
+    assert comparison["metric"] == "acceptedOutcomeRate"
+    assert comparison["pooledTaskClassMix"] == {"chore": 0.75, "implementation": 0.25}
+    assert comparison["projects"]["alpha"]["raw"]["value"] == 0.5
+    assert comparison["projects"]["beta"]["raw"]["value"] == 1.0
+    # beta never worked the hard class, so its comparison is explicitly partial.
+    assert comparison["projects"]["beta"]["normalized"]["status"] == "partial"
+    assert comparison["projects"]["alpha"]["normalized"]["status"] == "observed"
+
+    assert (
+        main(
+            [
+                "compare-projects",
+                "--outcomes",
+                str(outcomes),
+                "--metric",
+                "regressionEscapeRate",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text(encoding="utf-8"))["metric"] == "regressionEscapeRate"
 
 
 # Issue #119: the review-gate CLI surface the workflows invoke.
