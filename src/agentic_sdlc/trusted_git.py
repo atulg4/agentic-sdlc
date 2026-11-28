@@ -9,6 +9,7 @@ fail closed (exit 2), never fall back to PATH."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 
 from .trusted_exec import UntrustedExecutableError, candidate_reason, resolve_trusted
@@ -31,3 +32,32 @@ def git_candidate_reason(candidate: str) -> str | None:
 def trusted_git(environ: Mapping[str, str] | None = None) -> str:
     """The resolved path of a trusted git executable; UntrustedGitError when there is none."""
     return resolve_trusted("git", SYSTEM_GIT_PATHS, OVERRIDE_ENV, environ, UntrustedGitError)
+
+
+def strict_trusted_git(environ: Mapping[str, str] | None = None) -> str:
+    """Resolve Git without consulting the policy mode or override.
+
+    This is for library entry points that consume worker-controlled state even when they are
+    called outside the CLI's gate-command setup.  It deliberately implements the same strict
+    candidate rule as :func:`trusted_git`, while making LOCAL mode and AGENTIC_SDLC_GIT unable
+    to affect resolution.
+    """
+    env = os.environ if environ is None else environ
+    candidates = list(SYSTEM_GIT_PATHS)
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() != 0:
+        for entry in env.get("PATH", "").split(os.pathsep):
+            if entry and os.path.isabs(entry):
+                candidates.append(os.path.join(entry, "git"))
+    rejected: list[str] = []
+    for candidate in dict.fromkeys(candidates):
+        if not os.path.lexists(candidate):
+            continue
+        reason = candidate_reason(candidate)
+        if reason is None:
+            return os.path.realpath(candidate)
+        rejected.append(reason)
+    detail = "; ".join(rejected) or "no git executable was found"
+    raise UntrustedGitError(
+        "no strict trusted git executable (policy and override ignored): " + detail
+    )
