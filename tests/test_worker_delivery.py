@@ -149,7 +149,10 @@ class WorkerDeliveryTests(unittest.TestCase):
         self.assertFalse((self.checkout / "payload").exists())
 
     def test_recovered_proposal_reconstructed_by_existing_verifier(self):
-        self.stub('Path("payload").write_bytes(b"\\x00\\xffnew")\nPath("readme.txt").write_text("hello\\n")')
+        self.stub(
+            'Path("payload").write_bytes(b"\\x00\\xffnew")\n'
+            'Path("readme.txt").write_text("hello\\n")'
+        )
         attester = self.root / "attester"
         self.git("clone", "-q", str(self.checkout), str(attester))
         publisher = self.root / "publisher"
