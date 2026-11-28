@@ -194,3 +194,32 @@ def test_configurable_required_policy_phrase_fails_closed(tmp_path: Path) -> Non
     report = run_pre_review(tmp_path / "agentic-sdlc.toml", tmp_path, base)
 
     assert "required-policy-phrase-missing" in _codes(report)
+
+
+def test_yaml_merge_sequence_preserves_first_mapping_permissions(tmp_path: Path) -> None:
+    base = _init(tmp_path)
+    workflow = tmp_path / ".github/workflows/agent-review.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "name: review\n"
+        "on: pull_request\n"
+        "permissions: {}\n"
+        "jobs:\n"
+        "  first: &first\n"
+        "    permissions: {contents: write}\n"
+        "  second: &second\n"
+        "    permissions: {contents: read}\n"
+        "  review:\n"
+        "    <<: [*first, *second]\n"
+        "    steps:\n"
+        "      - uses: anthropics/claude-code-action@"
+        "be7b93b1907a4abad570368f3c74b6fe3807510b\n"
+        "        with:\n"
+        "          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}\n",
+        encoding="utf-8",
+    )
+
+    report = run_pre_review(tmp_path / "agentic-sdlc.toml", tmp_path, base)
+
+    assert "claude-job-contents-permission" in _codes(report)
+    assert report["passed"] is False
