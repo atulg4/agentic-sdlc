@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentic_sdlc.artifact import ArtifactError
+from agentic_sdlc.artifact import ArtifactError, create_manifest, verify_manifest, write_manifest
 from agentic_sdlc.executors import AuthMode, ExecutionType, ExecutorProfile, TaskClass
+from agentic_sdlc.git_diff import collect_git_diff
+from agentic_sdlc.policy import evaluate_diff, load_policy
 from agentic_sdlc.trusted_exec import use_trust_mode
 from agentic_sdlc.trusted_git import strict_trusted_git
 from agentic_sdlc.worker_delivery import deliver_subscription
@@ -145,3 +147,71 @@ class WorkerDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactError, "authorized base"):
             self.deliver(base="0" * 40)
         self.assertFalse((self.checkout / "payload").exists())
+
+    def test_recovered_proposal_reconstructed_by_existing_verifier(self):
+        self.stub('Path("payload").write_bytes(b"\\x00\\xffnew")\nPath("readme.txt").write_text("hello\\n")')
+        attester = self.root / "attester"
+        self.git("clone", "-q", str(self.checkout), str(attester))
+        publisher = self.root / "publisher"
+        self.git("clone", "-q", str(self.checkout), str(publisher))
+        receipt = self.deliver()
+        shutil.rmtree(self.checkout)
+        self.program.unlink()
+        self.assertEqual(self.deliver(resume=True), receipt)
+        proposal = self.run_dir / "proposal"
+        identity = dict(
+            expected_base_sha=self.base,
+            expected_repository="org/repo",
+            expected_request_number=8,
+        )
+        for checkout in (self.clean, attester):
+            verify_manifest(proposal / "change.patch", proposal / "manifest.json", **identity)
+            self.git("apply", "--check", str(proposal / "change.patch"), cwd=checkout)
+            self.git("apply", "--index", str(proposal / "change.patch"), cwd=checkout)
+        # A fresh attester reconstructs its own patch rather than trusting verifier output.
+        (self.clean / "readme.txt").write_text("modified by verifier\n")
+        snapshot = collect_git_diff(attester, self.base)
+        self.assertEqual(snapshot.paths, ("payload", "readme.txt"))
+        policy = load_policy(
+            Path(__file__).resolve().parents[1] / "examples/marketmaestro/agentic-sdlc.toml"
+        )
+        decision = evaluate_diff(
+            snapshot.paths,
+            snapshot.added_lines,
+            snapshot.deleted_lines,
+            policy,
+            patch_bytes=len(snapshot.patch),
+        )
+        self.assertTrue(decision.allowed)
+        verified = self.root / "verified.patch"
+        verified.write_bytes(snapshot.patch)
+        manifest = self.root / "verified.json"
+        write_manifest(
+            create_manifest(verified, base_sha=self.base, repository="org/repo", request_number=8),
+            manifest,
+        )
+        verify_manifest(verified, manifest, **identity)
+        self.git("apply", "--index", str(verified), cwd=publisher)
+        self.assertEqual((publisher / "payload").read_bytes(), b"\x00\xffnew")
+        self.assertEqual((publisher / "readme.txt").read_text(), "hello\n")
+        self.assertEqual(
+            self.git("write-tree", cwd=publisher), self.git("write-tree", cwd=attester)
+        )
+
+    def test_recovered_proposal_still_subject_to_trusted_path_policy(self):
+        self.stub('Path(".github").mkdir()\nPath(".github/forbidden").write_text("blocked")')
+        self.deliver()
+        proposal = self.run_dir / "proposal"
+        self.git("apply", "--index", str(proposal / "change.patch"), cwd=self.clean)
+        snapshot = collect_git_diff(self.clean, self.base)
+        policy = load_policy(
+            Path(__file__).resolve().parents[1] / "examples/marketmaestro/agentic-sdlc.toml"
+        )
+        decision = evaluate_diff(
+            snapshot.paths,
+            snapshot.added_lines,
+            snapshot.deleted_lines,
+            policy,
+            patch_bytes=len(snapshot.patch),
+        )
+        self.assertFalse(decision.allowed)
