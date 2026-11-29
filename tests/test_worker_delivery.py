@@ -12,7 +12,7 @@ from agentic_sdlc.git_diff import collect_git_diff
 from agentic_sdlc.policy import evaluate_diff, load_policy
 from agentic_sdlc.trusted_exec import use_trust_mode
 from agentic_sdlc.trusted_git import strict_trusted_git
-from agentic_sdlc.worker_delivery import deliver_subscription
+from agentic_sdlc.worker_delivery import _sync, deliver_subscription
 
 
 class WorkerDeliveryTests(unittest.TestCase):
@@ -130,6 +130,73 @@ class WorkerDeliveryTests(unittest.TestCase):
                 self.assertEqual(strict_trusted_git(), str(Path("/usr/bin/git").resolve()))
         finally:
             use_trust_mode(None)
+
+    def test_durable_proposal_sync_order(self):
+        synced = []
+        proposal = self.run_dir / "proposal"
+
+        def record(path):
+            synced.append((path, proposal.exists()))
+            _sync(path)
+
+        with patch("agentic_sdlc.worker_delivery._sync", side_effect=record):
+            receipt = self.deliver()
+        self.assertEqual(receipt["status"], "awaiting-verification")
+        self.assertEqual(
+            synced[:3],
+            [
+                (self.run_dir / "request.json", False),
+                (self.run_dir, False),
+                (self.root, False),
+            ],
+        )
+        self.assertIn((self.run_dir / "turn" / "status.json", False), synced)
+        stage_files = [
+            path for path, published in synced if not published and path.name == "change.patch"
+        ]
+        self.assertEqual(len(stage_files), 1)
+        stage = stage_files[0].parent
+        self.assertEqual(
+            synced[-8:],
+            [
+                (stage / "change.patch", False),
+                (stage / "manifest.json", False),
+                (stage, False),
+                (proposal / "change.patch", True),
+                (proposal / "manifest.json", True),
+                (proposal, True),
+                (self.run_dir, True),
+                (self.root, True),
+            ],
+        )
+
+    def test_sync_failure_before_worker_blocks_dispatch(self):
+        with (
+            patch("agentic_sdlc.worker_delivery.os.fsync", side_effect=OSError("disk error")),
+            self.assertRaisesRegex(ArtifactError, "durably sync"),
+        ):
+            self.deliver()
+        self.assertFalse((self.checkout / "payload").exists())
+        self.assertFalse((self.run_dir / "proposal").exists())
+
+    def test_sync_failure_after_rename_can_resume_without_worker(self):
+        proposal = self.run_dir / "proposal"
+
+        def fail_after_rename(path):
+            if path == self.run_dir and proposal.exists():
+                raise ArtifactError("simulated interrupted durability barrier")
+            _sync(path)
+
+        with (
+            patch("agentic_sdlc.worker_delivery._sync", side_effect=fail_after_rename),
+            self.assertRaisesRegex(ArtifactError, "interrupted durability barrier"),
+        ):
+            self.deliver()
+        self.assertTrue((proposal / "change.patch").is_file())
+        shutil.rmtree(self.checkout)
+        self.program.unlink()
+        receipt = self.deliver(resume=True)
+        self.assertEqual(receipt["status"], "awaiting-verification")
 
     def test_empty_proposal_cannot_advance(self):
         self.stub('Path("ignored").write_text("local cache")')
