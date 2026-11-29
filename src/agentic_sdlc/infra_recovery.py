@@ -406,6 +406,17 @@ def decide_retry(
     )
 
 
+# A diagnostic is untrusted and may mix credentials with arbitrary text.
+# Withhold the entire excerpt when it resembles a credential rather than
+# guessing a value boundary and leaking part of a quoted or multiline secret.
+_CREDENTIAL_SHAPE = re.compile(
+    r"\b(?:bearer|basic)\s+\S"
+    r"""|\b(?:authorization|[\w-]*(?:token|key|secret|password))['"]?\s*[:=]"""
+    r"|\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]+",
+    re.IGNORECASE,
+)
+
+
 def _sanitize_summary(last_error_summary: str) -> str:
     """Reduce an untrusted CI log excerpt to inert single-line marker text.
 
@@ -414,6 +425,8 @@ def _sanitize_summary(last_error_summary: str) -> str:
     silently reset the budget.
     """
 
+    if _CREDENTIAL_SHAPE.search(last_error_summary):
+        return "[REDACTED] credential-like diagnostic withheld"
     collapsed = " ".join(last_error_summary.split())
     neutralized = collapsed.replace("-->", "--&gt;").replace("<!--", "&lt;!--")
     return neutralized[:500] or "transient infrastructure retry budget exhausted"
