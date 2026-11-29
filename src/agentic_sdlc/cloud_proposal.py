@@ -33,12 +33,13 @@ def import_cloud_proposal(
     repository: str,
     issue: int,
     base: str,
-    patch: bytes,
+    patch: bytes | None,
     expected_sha256: str,
     max_patch_bytes: int,
 ) -> dict:
     """Save an untrusted exported patch in the caller's reserved, trusted run directory.
 
+    Pass patch=None to resume only an already saved result, without re-exporting.
     The trusted caller must bind the provider task ID and export to its existing
     issue lease, verify account access, and supply the policy byte limit. This
     helper neither retrieves nor authenticates provider results, acquires leases,
@@ -58,10 +59,18 @@ def import_cloud_proposal(
     ):
         raise ArtifactError("cloud export requires a task ID and exact request identity")
     if (
-        not isinstance(patch, bytes)
-        or type(max_patch_bytes) is not int
-        or not 0 < len(patch) <= max_patch_bytes
-        or hashlib.sha256(patch).hexdigest() != expected_sha256
+        type(max_patch_bytes) is not int
+        or max_patch_bytes < 1
+        or not isinstance(expected_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+        or (
+            patch is not None
+            and (
+                not isinstance(patch, bytes)
+                or not 0 < len(patch) <= max_patch_bytes
+                or hashlib.sha256(patch).hexdigest() != expected_sha256
+            )
+        )
     ):
         raise ArtifactError("cloud export is empty, oversized or has an unexpected digest")
     if run_dir.is_symlink() or not run_dir.is_dir():
@@ -94,6 +103,8 @@ def import_cloud_proposal(
                 raise ArtifactError("saved cloud source record is unreadable") from error
             if previous != source:
                 raise ArtifactError("existing cloud proposal belongs to another result")
+            if not 0 < files[0].stat().st_size <= max_patch_bytes:
+                raise ArtifactError("saved cloud proposal is empty or oversized")
             manifest = verify_manifest(
                 files[0],
                 files[1],
@@ -107,6 +118,8 @@ def import_cloud_proposal(
             _sync_directory(run_dir)
             return manifest
 
+        if patch is None:
+            raise ArtifactError("no saved cloud proposal to resume")
         with tempfile.TemporaryDirectory(dir=run_dir) as temporary:
             stage = Path(temporary)
             patch_file = stage / "change.patch"
