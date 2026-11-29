@@ -2387,7 +2387,9 @@ def _codex_cloud_import(args: argparse.Namespace) -> int:
     if not args.resume:
         export = Path(args.patch)
         if export.is_symlink() or not export.is_file():
-            raise ArtifactError("cloud export requires a regular file in trusted coordinator storage")
+            raise ArtifactError(
+                "cloud export requires a regular file in trusted coordinator storage"
+            )
         # Bound the read before constructing the durable proposal. The caller must
         # independently retrieve the export and bind its identity to the live lease.
         with export.open("rb") as handle:
