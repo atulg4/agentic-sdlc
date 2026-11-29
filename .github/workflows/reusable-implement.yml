@@ -586,7 +586,7 @@ jobs:
             .agentic-input/agent-message.md \
             .agentic-input/route.json
       - name: Stop when selected adapter is not installed on this runner
-        if: needs.prepare.outputs.selected_provider != 'codex' && needs.prepare.outputs.selected_provider != 'anthropic' && needs.prepare.outputs.selected_provider != 'saved-proposal' && !contains(fromJSON('["deepseek","zai","kimi"]'), needs.prepare.outputs.selected_provider)
+        if: needs.prepare.outputs.selected_provider != 'codex' && needs.prepare.outputs.selected_provider != 'anthropic' && inputs.proposal_sha256 == '' && !contains(fromJSON('["deepseek","zai","kimi"]'), needs.prepare.outputs.selected_provider)
         run: |
           set -euo pipefail
           printf 'Selected provider %s (%s) needs an installed patch-generation adapter on this runner.\n' \
@@ -594,13 +594,13 @@ jobs:
             '${{ needs.prepare.outputs.selected_model_alias }}' >&2
           exit 2
       - name: Restore saved subscription proposal
-        if: needs.prepare.outputs.selected_provider == 'saved-proposal'
+        if: inputs.proposal_sha256 != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: subscription-proposal-${{ inputs.issue_number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/incoming-subscription-proposal
       - name: Stage saved subscription proposal
-        if: needs.prepare.outputs.selected_provider == 'saved-proposal'
+        if: inputs.proposal_sha256 != ''
         env:
           INCOMING: ${{ runner.temp }}/incoming-subscription-proposal
           OUTPUT: ${{ github.workspace }}/.agentic-output
@@ -631,7 +631,7 @@ jobs:
           PY
           cp -- "$INCOMING/change.patch" "$INCOMING/manifest.json" "$OUTPUT/"
       - name: Collect and check proposed patch
-        if: needs.prepare.outputs.selected_provider != 'saved-proposal'
+        if: inputs.proposal_sha256 == ''
         env:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           CONFIG_PATH: ${{ inputs.config_path }}

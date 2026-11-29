@@ -21,9 +21,7 @@ class SavedProposalTests(unittest.TestCase):
 
     def test_import_is_bound_to_this_run_and_uses_the_normal_verifier(self):
         download = self.steps["Restore saved subscription proposal"]
-        self.assertEqual(
-            download["if"], "needs.prepare.outputs.selected_provider == 'saved-proposal'"
-        )
+        self.assertEqual(download["if"], "inputs.proposal_sha256 != ''")
         self.assertEqual(
             download["with"]["name"],
             "subscription-proposal-${{ inputs.issue_number }}-"
@@ -33,9 +31,7 @@ class SavedProposalTests(unittest.TestCase):
         self.assertNotIn("github-token", download["with"])
         self.assertNotIn("secrets.", str(download))
         collector = self.steps["Collect and check proposed patch"]
-        self.assertEqual(
-            collector["if"], "needs.prepare.outputs.selected_provider != 'saved-proposal'"
-        )
+        self.assertEqual(collector["if"], "inputs.proposal_sha256 == ''")
         self.assertIn("generate_patch", self.jobs["verify"]["needs"])
         self.assertIn("verify", self.jobs["attest_patch"]["needs"])
         self.assertIn("attest_patch", self.jobs["publish_draft"]["needs"])
@@ -47,8 +43,7 @@ class SavedProposalTests(unittest.TestCase):
         def accepts(agent, digest):
             result = subprocess.run(
                 ["bash", "-c", validate],
-                env=os.environ
-                | {"AGENT": agent, "PROPOSAL_SHA256": digest, "CLAUDE_AUTH_MODE": ""},
+                env=dict(os.environ, AGENT=agent, PROPOSAL_SHA256=digest, CLAUDE_AUTH_MODE=""),
                 capture_output=True,
             )
             return result.returncode == 0
