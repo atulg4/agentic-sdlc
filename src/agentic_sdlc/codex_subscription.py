@@ -29,6 +29,7 @@ MAX_OUTPUT_BYTES = 5 * 1024 * 1024
 MAX_PROMPT_BYTES = 256 * 1024
 MAX_LINE_BYTES = 256 * 1024
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,100}\Z")
+_THREAD = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _ENVIRONMENT = (
     "HOME",
     "PATH",
@@ -113,6 +114,9 @@ def describe_run(
         "billingMode": "subscription",
         "requestedModel": executor.model,
         "observedModel": None,
+        "observedThreadId": None,
+        "firstCommandObservedAt": None,
+        "turnCompletedObservedAt": None,
         "sandbox": sandbox,
         "timeoutSeconds": timeout_seconds,
         "processAlive": False,
@@ -321,7 +325,27 @@ def _run_turn(
             if not isinstance(event, dict):
                 stream_failed = True
                 continue
+            # Only retain the documented UUID-shaped local thread identity and
+            # receipt timestamps; never persist command text or other event payloads.
+            # The ephemeral client thread is not a hosted task or resume handle.
+            if event.get("type") == "thread.started":
+                thread = event.get("thread_id")
+                if not isinstance(thread, str) or not _THREAD.fullmatch(thread):
+                    stream_failed = True
+                elif report["observedThreadId"] is None:
+                    report["observedThreadId"] = thread
+                    heartbeat()
+                elif report["observedThreadId"] != thread:
+                    stream_failed = True
             item = event.get("item")
+            if (
+                event.get("type") == "item.started"
+                and isinstance(item, dict)
+                and item.get("type") == "command_execution"
+                and report["firstCommandObservedAt"] is None
+            ):
+                report["firstCommandObservedAt"] = _timestamp()
+                heartbeat()
             if (
                 event.get("type") == "item.completed"
                 and isinstance(item, dict)
@@ -333,6 +357,9 @@ def _run_turn(
                 stream_failed = True
             if event.get("type") == "turn.completed":
                 completed = True
+                if report["turnCompletedObservedAt"] is None:
+                    report["turnCompletedObservedAt"] = _timestamp()
+                    heartbeat()
                 usage = event.get("usage")
                 if isinstance(usage, dict):
                     observed = [
