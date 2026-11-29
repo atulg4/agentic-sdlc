@@ -1,11 +1,13 @@
 """An exported cloud diff can be recovered without starting a second worker."""
 
 import hashlib
+import json
 
 import pytest
 
 from agentic_sdlc import cloud_proposal
 from agentic_sdlc.artifact import ArtifactError
+from agentic_sdlc.cli import main
 from agentic_sdlc.cloud_proposal import import_cloud_proposal
 
 PATCH = b"diff --git a/example b/example\n--- a/example\n+++ b/example\n@@ -1 +1 @@\n-a\n+b\n"
@@ -119,3 +121,66 @@ def test_symlink_proposal_is_rejected(tmp_path):
     with pytest.raises(ArtifactError):
         recover(tmp_path)
     assert not list(other.iterdir())
+
+
+def test_cloud_import_command_replays_saved_proposal(tmp_path, capsys):
+    run = tmp_path / "run"
+    run.mkdir()
+    export = tmp_path / "export.patch"
+    export.write_bytes(PATCH)
+    args = [
+        "codex-cloud-import",
+        "--run-dir",
+        str(run),
+        "--task-id",
+        "task-original",
+        "--repository",
+        "owner/project",
+        "--issue",
+        "42",
+        "--base",
+        "a" * 40,
+        "--patch",
+        str(export),
+        "--sha256",
+        DIGEST,
+        "--max-patch-bytes",
+        "1024",
+    ]
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "awaiting-verification"
+    assert result["manifest"]["patchSha256"] == DIGEST
+    assert "task-original" not in json.dumps(result)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    assert (run / "proposal" / "change.patch").read_bytes() == PATCH
+
+
+def test_cloud_import_command_rejects_oversize_export(tmp_path, capsys):
+    run = tmp_path / "run"
+    run.mkdir()
+    export = tmp_path / "export.patch"
+    export.write_bytes(PATCH)
+    args = [
+        "codex-cloud-import",
+        "--run-dir",
+        str(run),
+        "--task-id",
+        "task-original",
+        "--repository",
+        "owner/project",
+        "--issue",
+        "42",
+        "--base",
+        "a" * 40,
+        "--patch",
+        str(export),
+        "--sha256",
+        DIGEST,
+        "--max-patch-bytes",
+        "1",
+    ]
+    assert main(args) == 2
+    assert "oversized" in capsys.readouterr().err
+    assert not (run / "proposal").exists()
