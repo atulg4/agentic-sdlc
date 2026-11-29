@@ -2383,15 +2383,17 @@ def _codex_cloud_import(args: argparse.Namespace) -> int:
 
     if args.max_patch_bytes < 1:
         raise ArtifactError("cloud export byte limit must be positive")
-    export = Path(args.patch)
-    if export.is_symlink() or not export.is_file():
-        raise ArtifactError("cloud export requires a regular file in trusted coordinator storage")
-    # Bound the read before constructing the durable proposal. The caller must
-    # independently retrieve the export and bind its identity to the live lease.
-    with export.open("rb") as handle:
-        patch = handle.read(args.max_patch_bytes + 1)
-    if len(patch) > args.max_patch_bytes:
-        raise ArtifactError("cloud export is oversized")
+    patch = None
+    if not args.resume:
+        export = Path(args.patch)
+        if export.is_symlink() or not export.is_file():
+            raise ArtifactError("cloud export requires a regular file in trusted coordinator storage")
+        # Bound the read before constructing the durable proposal. The caller must
+        # independently retrieve the export and bind its identity to the live lease.
+        with export.open("rb") as handle:
+            patch = handle.read(args.max_patch_bytes + 1)
+        if len(patch) > args.max_patch_bytes:
+            raise ArtifactError("cloud export is oversized")
     manifest = import_cloud_proposal(
         Path(args.run_dir),
         task_id=args.task_id,
@@ -4602,7 +4604,9 @@ def build_parser() -> argparse.ArgumentParser:
     cloud_import.add_argument("--repository", required=True)
     cloud_import.add_argument("--issue", type=int, required=True)
     cloud_import.add_argument("--base", required=True)
-    cloud_import.add_argument("--patch", required=True)
+    cloud_mode = cloud_import.add_mutually_exclusive_group(required=True)
+    cloud_mode.add_argument("--patch")
+    cloud_mode.add_argument("--resume", action="store_true")
     cloud_import.add_argument("--sha256", required=True)
     cloud_import.add_argument("--max-patch-bytes", type=int, required=True)
     cloud_import.set_defaults(handler=_codex_cloud_import)
