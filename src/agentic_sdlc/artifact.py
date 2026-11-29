@@ -79,8 +79,11 @@ def verify_manifest(
     patch_path = Path(patch)
     if not patch_path.is_file():
         raise ArtifactError("patch artifact does not exist")
+    size = patch_path.stat().st_size
+    if size < 1:
+        raise ArtifactError("patch artifact is empty")
     checks = {
-        "patchBytes": patch_path.stat().st_size,
+        "patchBytes": size,
         "patchSha256": _digest(patch_path),
     }
     if expected_base_sha is not None:
