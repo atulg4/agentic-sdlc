@@ -1,7 +1,6 @@
 """An exported cloud diff can be recovered without starting a second worker."""
 
 import hashlib
-from pathlib import Path
 
 import pytest
 
