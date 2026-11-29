@@ -83,7 +83,9 @@ def import_cloud_proposal(
         if proposal.is_symlink():
             raise ArtifactError("cloud proposal must not be a symbolic link")
         if proposal.exists():
-            files = [proposal / name for name in ("change.patch", "manifest.json", "cloud-source.json")]
+            files = [
+                proposal / name for name in ("change.patch", "manifest.json", "cloud-source.json")
+            ]
             if not proposal.is_dir() or any(f.is_symlink() or not f.is_file() for f in files):
                 raise ArtifactError("existing proposal is not a complete cloud import")
             try:
