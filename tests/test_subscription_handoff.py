@@ -1,0 +1,111 @@
+"""The coordinator's upload inputs are bound to the same live publishing run."""
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
+import pytest
+
+from agentic_sdlc.artifact import ArtifactError, create_manifest, write_manifest
+from agentic_sdlc.leases import Lease, LeaseError
+from agentic_sdlc.subscription_handoff import prepare_handoff, proposal_run_dir
+
+REPO = "owner/project"
+BASE = "a" * 40
+RUN = 123
+ISSUE = 17
+
+
+@pytest.fixture
+def saved(tmp_path):
+    directory = proposal_run_dir(tmp_path, run_id=RUN, issue=ISSUE) / "proposal"
+    directory.mkdir(parents=True)
+    proposed = directory / "change.patch"
+    proposed.write_bytes(b"saved patch")
+    manifest = create_manifest(proposed, base_sha=BASE, repository=REPO, request_number=ISSUE)
+    write_manifest(manifest, directory / "manifest.json")
+    return directory, manifest
+
+
+def prepare(root, **overrides):
+    options = {
+        "run_id": RUN,
+        "run_attempt": 1,
+        "repository": REPO,
+        "issue": ISSUE,
+        "base": BASE,
+        "gh": object(),
+    }
+    return prepare_handoff(root, **(options | overrides))
+
+
+def test_same_run_handoff_and_retry(tmp_path, saved):
+    directory, manifest = saved
+    lease = Lease(
+        ISSUE,
+        "forge-actions",
+        "run-123",
+        "agent/issue-17-123",
+        datetime.now(UTC) + timedelta(minutes=10),
+    )
+    with patch("agentic_sdlc.subscription_handoff.renew", return_value=lease) as renew:
+        first = prepare(tmp_path)
+        second = prepare(tmp_path, run_attempt=2)
+    assert renew.call_count == 2
+    assert all(call.kwargs["session"] == "run-123" for call in renew.call_args_list)
+    assert first.artifact_name == "subscription-proposal-17-123-1"
+    assert second.artifact_name == "subscription-proposal-17-123-2"
+    assert first.patch_sha256 == second.patch_sha256 == manifest["patchSha256"]
+    assert first.files == (directory / "change.patch", directory / "manifest.json")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"run_id": 124},
+        {"run_id": 0},
+        {"run_attempt": 0},
+        {"issue": 18},
+        {"repository": "other/project"},
+        {"base": "b" * 40},
+    ],
+)
+def test_wrong_identity_never_renews(tmp_path, saved, overrides):
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError),
+    ):
+        prepare(tmp_path, **overrides)
+    renew.assert_not_called()
+
+
+def test_corrupt_patch_never_renews(tmp_path, saved):
+    directory, _ = saved
+    (directory / "change.patch").write_bytes(b"changed after capture")
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError),
+    ):
+        prepare(tmp_path)
+    renew.assert_not_called()
+
+
+def test_symlink_input_never_renews(tmp_path, saved):
+    directory, _ = saved
+    file = directory / "change.patch"
+    other = tmp_path / "other.patch"
+    file.rename(other)
+    file.symlink_to(other)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError),
+    ):
+        prepare(tmp_path)
+    renew.assert_not_called()
+
+
+def test_expired_or_unowned_lease_stops_handoff(tmp_path, saved):
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        pytest.raises(LeaseError),
+    ):
+        prepare(tmp_path)
