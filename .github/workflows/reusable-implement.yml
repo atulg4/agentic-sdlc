@@ -51,10 +51,15 @@ on:
         default: true
         type: boolean
       agent:
-        description: Patch generator, codex or claude
+        description: Patch source (codex, claude, route, or saved-proposal)
         required: false
         default: codex
         type: string
+      proposal_sha256:
+        description: SHA-256 of the saved patch from the trusted caller's capture job
+        required: false
+        type: string
+        default: ""
       claude_auth_mode:
         description: Claude authentication mode, subscription_oauth or direct_api
         required: false
@@ -148,9 +153,20 @@ jobs:
         env:
           AGENT: ${{ inputs.agent }}
           CLAUDE_AUTH_MODE: ${{ inputs.claude_auth_mode }}
+          PROPOSAL_SHA256: ${{ inputs.proposal_sha256 }}
         run: |
           set -euo pipefail
+          if [ "$AGENT" != "saved-proposal" ] && [ -n "$PROPOSAL_SHA256" ]; then
+            printf 'A proposal digest requires the saved-proposal source.\n' >&2
+            exit 2
+          fi
           case "$AGENT" in
+            saved-proposal)
+              [[ "$PROPOSAL_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+                printf 'The saved proposal requires its expected SHA-256 digest.\n' >&2
+                exit 2
+              }
+              ;;
             codex|route) ;;
             claude)
               case "$CLAUDE_AUTH_MODE" in
@@ -259,6 +275,11 @@ jobs:
             # patch generation always dispatches from the selected executor.
             auth_mode=api-key
             case "$AGENT" in
+              saved-proposal)
+                provider=saved-proposal
+                model=unknown
+                auth_mode=none
+                ;;
               codex)
                 provider=codex
                 model=codex
@@ -307,6 +328,11 @@ jobs:
           test -n "$selected"
           jq -r --arg id "$selected" '.candidates[] | select(.executorId == $id)' \
             .agentic-input/route.json > .agentic-input/selected-executor.json
+          if [ "$(jq -r '.provider' .agentic-input/selected-executor.json)" = saved-proposal ] &&
+             [ "$AGENT" != saved-proposal ]; then
+            printf 'Importing a proposal requires an explicit saved-proposal source.\n' >&2
+            exit 2
+          fi
           printf 'selected_executor_id=%s\n' "$selected" >> "$GITHUB_OUTPUT"
           printf 'selected_provider=%s\n' "$(jq -r '.provider' .agentic-input/selected-executor.json)" >> "$GITHUB_OUTPUT"
           printf 'selected_model=%s\n' "$(jq -r '.model' .agentic-input/selected-executor.json)" >> "$GITHUB_OUTPUT"
@@ -386,8 +412,17 @@ jobs:
           GH_TOKEN: ${{ steps.lease-token.outputs.token }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           CONFIG_PATH: ${{ inputs.config_path }}
+          AGENT: ${{ inputs.agent }}
         run: |
           set -euo pipefail
+          if [ "$AGENT" = "saved-proposal" ]; then
+            PYTHONPATH="${GITHUB_WORKSPACE}/.agentic-platform/src" \
+              python3 -m agentic_sdlc renew \
+                --project "$GITHUB_REPOSITORY" --issue "$ISSUE_NUMBER" \
+                --session "run-${GITHUB_RUN_ID}" --config "$CONFIG_PATH"
+            printf 'state=claimed\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           status=0
           PYTHONPATH="${GITHUB_WORKSPACE}/.agentic-platform/src" \
             python3 -m agentic_sdlc claim \
@@ -551,14 +586,52 @@ jobs:
             .agentic-input/agent-message.md \
             .agentic-input/route.json
       - name: Stop when selected adapter is not installed on this runner
-        if: needs.prepare.outputs.selected_provider != 'codex' && needs.prepare.outputs.selected_provider != 'anthropic' && !contains(fromJSON('["deepseek","zai","kimi"]'), needs.prepare.outputs.selected_provider)
+        if: needs.prepare.outputs.selected_provider != 'codex' && needs.prepare.outputs.selected_provider != 'anthropic' && needs.prepare.outputs.selected_provider != 'saved-proposal' && !contains(fromJSON('["deepseek","zai","kimi"]'), needs.prepare.outputs.selected_provider)
         run: |
           set -euo pipefail
           printf 'Selected provider %s (%s) needs an installed patch-generation adapter on this runner.\n' \
             '${{ needs.prepare.outputs.selected_provider }}' \
             '${{ needs.prepare.outputs.selected_model_alias }}' >&2
           exit 2
+      - name: Restore saved subscription proposal
+        if: needs.prepare.outputs.selected_provider == 'saved-proposal'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: subscription-proposal-${{ inputs.issue_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incoming-subscription-proposal
+      - name: Stage saved subscription proposal
+        if: needs.prepare.outputs.selected_provider == 'saved-proposal'
+        env:
+          INCOMING: ${{ runner.temp }}/incoming-subscription-proposal
+          OUTPUT: ${{ github.workspace }}/.agentic-output
+          ENGINE: ${{ github.workspace }}/.agentic-platform/src
+          EXPECTED_DIGEST: ${{ inputs.proposal_sha256 }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          cd "$INCOMING"
+          for file in manifest.json change.patch; do
+            test -f "$file" && test ! -L "$file" || exit 2
+          done
+          test -s change.patch
+          test "$(sha256sum change.patch | cut -d' ' -f1)" = "$EXPECTED_DIGEST"
+          # Import only the two data files. No provider program or supplied check runs here.
+          cd /
+          PYTHONPATH="$ENGINE" python3 -P - "$INCOMING" "$BASE_SHA" "$GITHUB_REPOSITORY" "$ISSUE_NUMBER" <<'PY'
+          import sys
+          from pathlib import Path
+          from agentic_sdlc.artifact import verify_manifest
+
+          incoming, base, repository, issue = sys.argv[1:]
+          directory = Path(incoming)
+          verify_manifest(directory / "change.patch", directory / "manifest.json",
+                          expected_base_sha=base, expected_repository=repository,
+                          expected_request_number=int(issue))
+          PY
+          cp -- "$INCOMING/change.patch" "$INCOMING/manifest.json" "$OUTPUT/"
       - name: Collect and check proposed patch
+        if: needs.prepare.outputs.selected_provider != 'saved-proposal'
         env:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           CONFIG_PATH: ${{ inputs.config_path }}
