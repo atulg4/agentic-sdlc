@@ -4,6 +4,7 @@ import hashlib
 
 import pytest
 
+from agentic_sdlc import cloud_proposal
 from agentic_sdlc.artifact import ArtifactError
 from agentic_sdlc.cloud_proposal import import_cloud_proposal
 
@@ -32,8 +33,6 @@ def test_import_and_restart(tmp_path):
 
 
 def test_restart_after_interrupted_rename_barrier(tmp_path, monkeypatch):
-    from agentic_sdlc import cloud_proposal
-
     sync_directory = cloud_proposal._sync_directory
     proposal = tmp_path / "proposal"
 
@@ -47,10 +46,10 @@ def test_restart_after_interrupted_rename_barrier(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="interrupted final directory sync"):
             recover(tmp_path)
 
-    files = {
-        file.name: (file.stat().st_ino, file.read_bytes())
-        for file in proposal.iterdir()
-    }
+    def snapshot():
+        return {file.name: (file.stat().st_ino, file.read_bytes()) for file in proposal.iterdir()}
+
+    files = snapshot()
     assert set(files) == {"change.patch", "manifest.json", "cloud-source.json"}
 
     def no_second_staging(*args, **kwargs):
@@ -59,10 +58,7 @@ def test_restart_after_interrupted_rename_barrier(tmp_path, monkeypatch):
     with monkeypatch.context() as retry:
         retry.setattr(cloud_proposal.tempfile, "TemporaryDirectory", no_second_staging)
         assert recover(tmp_path)["patchSha256"] == DIGEST
-    assert files == {
-        file.name: (file.stat().st_ino, file.read_bytes())
-        for file in proposal.iterdir()
-    }
+    assert files == snapshot()
 
 
 @pytest.mark.parametrize(
