@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -51,3 +52,30 @@ def test_manifest_rejects_changed_patch(tmp_path: Path) -> None:
 
     with pytest.raises(ArtifactError, match="patch manifest mismatch"):
         verify_manifest(patch, manifest)
+
+
+def test_verify_manifest_rejects_self_consistent_empty_patch(tmp_path: Path) -> None:
+    patch = tmp_path / "change.patch"
+    manifest = tmp_path / "manifest.json"
+    patch.write_bytes(b"")
+    # An untrusted artifact can supply a matching hash and byte count without
+    # using create_manifest. Verification must enforce the same nonempty rule.
+    write_manifest(
+        {
+            "schemaVersion": 1,
+            "baseSha": "a" * 40,
+            "repository": "owner/repository",
+            "requestNumber": 17,
+            "patchBytes": 0,
+            "patchSha256": hashlib.sha256(b"").hexdigest(),
+        },
+        manifest,
+    )
+    with pytest.raises(ArtifactError, match="patch artifact is empty"):
+        verify_manifest(
+            patch,
+            manifest,
+            expected_base_sha="a" * 40,
+            expected_repository="owner/repository",
+            expected_request_number=17,
+        )
