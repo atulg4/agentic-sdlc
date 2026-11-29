@@ -184,3 +184,56 @@ def test_cloud_import_command_rejects_oversize_export(tmp_path, capsys):
     assert main(args) == 2
     assert "oversized" in capsys.readouterr().err
     assert not (run / "proposal").exists()
+
+
+def test_resume_command_without_original_export(tmp_path, capsys, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    recover(run)
+    args = [
+        "codex-cloud-import",
+        "--run-dir",
+        str(run),
+        "--task-id",
+        "task-original",
+        "--repository",
+        "owner/project",
+        "--issue",
+        "42",
+        "--base",
+        "a" * 40,
+        "--resume",
+        "--sha256",
+        DIGEST,
+        "--max-patch-bytes",
+        "1024",
+    ]
+    proposal = run / "proposal"
+    original = {f.name: (f.stat().st_ino, f.read_bytes()) for f in proposal.iterdir()}
+
+    def no_staging(*args, **kwargs):
+        pytest.fail("resume must not stage or replace a proposal")
+
+    monkeypatch.setattr(cloud_proposal.tempfile, "TemporaryDirectory", no_staging)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["manifest"]["patchSha256"] == DIGEST
+    assert {f.name: (f.stat().st_ino, f.read_bytes()) for f in proposal.iterdir()} == original
+    assert main(args[:-1] + ["1"]) == 2
+    assert "oversized" in capsys.readouterr().err
+
+
+def test_resume_cannot_create_or_replace_proposal(tmp_path):
+    with pytest.raises(ArtifactError, match="no saved cloud proposal"):
+        recover(tmp_path, patch=None)
+    assert not (tmp_path / "proposal").exists()
+    first = recover(tmp_path)
+    assert recover(tmp_path, patch=None) == first
+    with pytest.raises(ArtifactError):
+        recover(tmp_path, patch=None, task_id="task-other")
+    with pytest.raises(ArtifactError):
+        recover(tmp_path, patch=None, expected_sha256="0" * 64)
+    patch_file = tmp_path / "proposal" / "change.patch"
+    patch_file.write_bytes(b"corrupt")
+    with pytest.raises(ArtifactError):
+        recover(tmp_path, patch=None)
+    assert patch_file.read_bytes() == b"corrupt"
