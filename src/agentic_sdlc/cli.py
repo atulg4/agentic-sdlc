@@ -2378,6 +2378,34 @@ def _codex_subscription_run(args: argparse.Namespace) -> int:
     return 0 if not args.execute or result.get("status") == "completed" else 2
 
 
+def _codex_cloud_import(args: argparse.Namespace) -> int:
+    from .cloud_proposal import import_cloud_proposal
+
+    if args.max_patch_bytes < 1:
+        raise ArtifactError("cloud export byte limit must be positive")
+    export = Path(args.patch)
+    if export.is_symlink() or not export.is_file():
+        raise ArtifactError("cloud export requires a regular file in trusted coordinator storage")
+    # Bound the read before constructing the durable proposal. The caller must
+    # independently retrieve the export and bind its identity to the live lease.
+    with export.open("rb") as handle:
+        patch = handle.read(args.max_patch_bytes + 1)
+    if len(patch) > args.max_patch_bytes:
+        raise ArtifactError("cloud export is oversized")
+    manifest = import_cloud_proposal(
+        Path(args.run_dir),
+        task_id=args.task_id,
+        repository=args.repository,
+        issue=args.issue,
+        base=args.base,
+        patch=patch,
+        expected_sha256=args.sha256,
+        max_patch_bytes=args.max_patch_bytes,
+    )
+    _write({"status": "awaiting-verification", "manifest": manifest}, None)
+    return 0
+
+
 #: The run kinds each packet role's dispatches may seed: builders produce,
 #: testers verify, reviewers review. A producing envelope recorded under a
 #: non-producing kind would launder its agent past review exclusions.
@@ -4564,6 +4592,20 @@ def build_parser() -> argparse.ArgumentParser:
     delivery_mode.add_argument("--execute", action="store_true")
     delivery_mode.add_argument("--resume", action="store_true")
     delivery.set_defaults(handler=_codex_subscription_run)
+
+    cloud_import = commands.add_parser(
+        "codex-cloud-import",
+        help="save a separately retrieved cloud patch in trusted coordinator storage",
+    )
+    cloud_import.add_argument("--run-dir", required=True)
+    cloud_import.add_argument("--task-id", required=True)
+    cloud_import.add_argument("--repository", required=True)
+    cloud_import.add_argument("--issue", type=int, required=True)
+    cloud_import.add_argument("--base", required=True)
+    cloud_import.add_argument("--patch", required=True)
+    cloud_import.add_argument("--sha256", required=True)
+    cloud_import.add_argument("--max-patch-bytes", type=int, required=True)
+    cloud_import.set_defaults(handler=_codex_cloud_import)
 
     orchestrate = commands.add_parser("orchestrate")
     orchestrate.add_argument(
