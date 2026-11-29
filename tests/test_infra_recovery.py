@@ -438,9 +438,7 @@ def test_credential_shaped_diagnostics_are_withheld_before_persistence() -> None
         ("Authorization: Basic example-encoded-value", "example-encoded-value"),
     )
     for diagnostic, sensitive_value in cases:
-        state = RetryState(
-            {RetryState.key("atulg4/agentic-sdlc", 129, 456, HEAD): {"attempts": 3}}
-        )
+        state = RetryState({RetryState.key("atulg4/agentic-sdlc", 129, 456, HEAD): {"attempts": 3}})
         decision = decide_retry(
             repository="atulg4/agentic-sdlc",
             pull_request_number=129,
