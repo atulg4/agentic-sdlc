@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from agentic_sdlc.cli import main
 from agentic_sdlc.factory_plan import build_factory_plan, default_factory_plan
 from agentic_sdlc.policy import load_policy
 from agentic_sdlc.work_graph import WorkGraphError, WorkUnitSpec
@@ -97,3 +99,64 @@ def test_plan_rejects_invalid_identity_and_missing_default_scope(policy_file: Pa
             mission_version="1.0.0",
             write_paths=(),
         )
+
+def test_plan_factory_cli_matches_library(policy_file: Path, tmp_path: Path, capsys) -> None:
+    output = tmp_path / "plan.json"
+    args = [
+        "plan-factory",
+        "--config",
+        str(policy_file),
+        "--issue",
+        "120",
+        "--request-digest",
+        REQUEST,
+        "--mission-id",
+        "implementation-worker",
+        "--mission-version",
+        "1.0.0",
+        "--write-path",
+        "src/one.py",
+        "--write-path",
+        "tests/test_one.py",
+    ]
+    assert main([*args, "--output", str(output)]) == 0
+    expected = default_factory_plan(
+        load_policy(policy_file),
+        issue_number=120,
+        request_digest=REQUEST,
+        mission_id="implementation-worker",
+        mission_version="1.0.0",
+        write_paths=("src/one.py", "tests/test_one.py"),
+    )
+    assert json.loads(output.read_text(encoding="utf-8")) == expected
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+@pytest.mark.parametrize("issue, digest", [("0", REQUEST), ("120", "invalid")])
+def test_plan_factory_cli_rejects_invalid_identity(
+    policy_file: Path, tmp_path: Path, capsys, issue: str, digest: str
+) -> None:
+    output = tmp_path / "plan.json"
+    result = main(
+        [
+            "plan-factory",
+            "--config",
+            str(policy_file),
+            "--issue",
+            issue,
+            "--request-digest",
+            digest,
+            "--mission-id",
+            "implementation-worker",
+            "--mission-version",
+            "1.0.0",
+            "--write-path",
+            "src/one.py",
+            "--output",
+            str(output),
+        ]
+    )
+    assert result == 2
+    assert "ERROR:" in capsys.readouterr().err
+    assert not output.exists()
