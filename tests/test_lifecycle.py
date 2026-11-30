@@ -25,8 +25,10 @@ def _autonomy_ready() -> AutonomyGateEvidence:
     )
 
 
-def _driver_at(state: WorkUnitState) -> tuple[AutonomousLifecycleDriver, Orchestrator, str]:
-    orchestrator = Orchestrator()
+def _driver_at(
+    state: WorkUnitState, *, max_repair_cycles: int = 3
+) -> tuple[AutonomousLifecycleDriver, Orchestrator, str]:
+    orchestrator = Orchestrator(max_repair_cycles=max_repair_cycles)
     unit_id = "github:atulg4/example:issue:51"
     orchestrator.create_unit(unit_id, event_key="create", timestamp="2026-08-15T06:00:00Z")
     path = [
@@ -43,6 +45,11 @@ def _driver_at(state: WorkUnitState) -> tuple[AutonomousLifecycleDriver, Orchest
     for index, target in enumerate(path, start=1):
         if orchestrator.get(unit_id).state is state:
             break
+        if target is WorkUnitState.IMPLEMENTING and state is not target:
+            _record_stage(orchestrator, unit_id, "implementation", "a" * 40)
+            continue
+        if target is WorkUnitState.REVIEWING:
+            _record_stage(orchestrator, unit_id, "verification", "a" * 40)
         orchestrator.transition(
             unit_id,
             target,
@@ -198,6 +205,7 @@ def test_implementation_must_pass_before_verification_starts() -> None:
 
 def test_failed_deterministic_verification_enters_bounded_repair() -> None:
     driver, orchestrator, unit_id = _driver_at(WorkUnitState.VERIFYING)
+    _record_stage(orchestrator, unit_id, "verification", "a" * 40, result="failed")
 
     result = driver.advance(
         unit_id,
@@ -205,6 +213,7 @@ def test_failed_deterministic_verification_enters_bounded_repair() -> None:
         event_key="verify-fail",
         autonomy=_autonomy_ready(),
         verification=StageResult.FAILED,
+        candidate_head="a" * 40,
     )
 
     assert result.to_state is WorkUnitState.REPAIR_NEEDED
@@ -213,31 +222,28 @@ def test_failed_deterministic_verification_enters_bounded_repair() -> None:
 
 
 def test_failed_deterministic_verification_blocks_only_after_repair_budget_exhausted() -> None:
-    orchestrator = Orchestrator(max_repair_cycles=1)
-    unit_id = "github:atulg4/example:issue:52"
-    orchestrator.create_unit(unit_id, event_key="create", timestamp="2026-08-15T06:00:00Z")
-    for index, target in enumerate(
-        [
-            WorkUnitState.TRIAGED,
-            WorkUnitState.SPECIFIED,
-            WorkUnitState.PLANNED,
-            WorkUnitState.APPROVED,
-            WorkUnitState.DISPATCHED,
-            WorkUnitState.IMPLEMENTING,
-            WorkUnitState.VERIFYING,
-        ],
-        start=1,
-    ):
-        orchestrator.transition(
-            unit_id,
-            target,
-            actor="test-system",
-            actor_kind="system",
-            event_key=f"seed-{index}",
-            timestamp="2026-08-15T06:00:00Z",
-        )
-    orchestrator.get(unit_id).repair_count = 1
-    driver = AutonomousLifecycleDriver(orchestrator)
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.VERIFYING, max_repair_cycles=1)
+    _record_stage(orchestrator, unit_id, "verification", "a" * 40, result="failed")
+    failed = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:01:00Z",
+        event_key="first-verification-failed",
+        autonomy=_autonomy_ready(),
+        verification=StageResult.FAILED,
+        candidate_head="a" * 40,
+    )
+    assert failed.to_state is WorkUnitState.REPAIR_NEEDED
+    _record_stage(orchestrator, unit_id, "repair", "b" * 40)
+    repaired = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:01:00Z",
+        event_key="repair-completed",
+        autonomy=_autonomy_ready(),
+        repair=StageResult.PASSED,
+        candidate_head="b" * 40,
+    )
+    assert repaired.to_state is WorkUnitState.RE_REVIEWING
+    _record_stage(orchestrator, unit_id, "verification", "b" * 40, result="failed")
 
     result = driver.advance(
         unit_id,
@@ -245,6 +251,7 @@ def test_failed_deterministic_verification_blocks_only_after_repair_budget_exhau
         event_key="verify-fail-exhausted",
         autonomy=_autonomy_ready(),
         verification=StageResult.FAILED,
+        candidate_head="b" * 40,
     )
 
     assert result.to_state is WorkUnitState.BLOCKED
@@ -253,6 +260,7 @@ def test_failed_deterministic_verification_blocks_only_after_repair_budget_exhau
 
 def test_review_changes_enter_bounded_repair_path() -> None:
     driver, orchestrator, unit_id = _driver_at(WorkUnitState.REVIEWING)
+    _record_stage(orchestrator, unit_id, "review", "a" * 40)
 
     requested = driver.advance(
         unit_id,
@@ -260,6 +268,7 @@ def test_review_changes_enter_bounded_repair_path() -> None:
         event_key="review-changes",
         autonomy=_autonomy_ready(),
         review=StageResult.CHANGES_REQUESTED,
+        candidate_head="a" * 40,
     )
     assert requested.to_state is WorkUnitState.REPAIR_NEEDED
 
@@ -311,9 +320,41 @@ def test_review_changes_enter_bounded_repair_path() -> None:
     assert repaired.to_state is WorkUnitState.RE_REVIEWING
     assert orchestrator.get(unit_id).state is WorkUnitState.RE_REVIEWING
 
+    stale = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:04:00Z",
+        event_key="stale-review",
+        autonomy=_autonomy_ready(),
+        review=StageResult.PASSED,
+        candidate_head="c" * 40,
+    )
+    assert not stale.advanced
+    _record_stage(orchestrator, unit_id, "review", "c" * 40)
+    premature_review = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:04:00Z",
+        event_key="review-before-verification",
+        autonomy=_autonomy_ready(),
+        review=StageResult.PASSED,
+        candidate_head="c" * 40,
+    )
+    assert not premature_review.advanced
+    _record_stage(orchestrator, unit_id, "verification", "c" * 40)
+    _record_stage(orchestrator, unit_id, "review", "c" * 40)
+    ready = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:04:00Z",
+        event_key="fresh-verification-and-review",
+        autonomy=_autonomy_ready(),
+        review=StageResult.PASSED,
+        candidate_head="c" * 40,
+    )
+    assert ready.to_state is WorkUnitState.READY_FOR_HUMAN_MERGE
+
 
 def test_review_approval_stops_at_protected_merge_executor_boundary() -> None:
     driver, orchestrator, unit_id = _driver_at(WorkUnitState.REVIEWING)
+    _record_stage(orchestrator, unit_id, "review", "a" * 40)
 
     approved = driver.advance(
         unit_id,
@@ -321,6 +362,7 @@ def test_review_approval_stops_at_protected_merge_executor_boundary() -> None:
         event_key="review-pass",
         autonomy=_autonomy_ready(),
         review=StageResult.PASSED,
+        candidate_head="a" * 40,
     )
     assert approved.to_state is WorkUnitState.READY_FOR_HUMAN_MERGE
 
@@ -496,3 +538,75 @@ def test_unrecorded_implementation_outcome_does_not_advance(outcome: StageResult
     )
     assert not result.advanced
     assert orchestrator.get(unit_id).state is WorkUnitState.IMPLEMENTING
+
+
+def _record_stage(
+    orchestrator: Orchestrator,
+    unit_id: str,
+    kind: str,
+    head: str,
+    *,
+    result: str = "succeeded",
+) -> None:
+    envelope = _worker_envelope(kind)
+    if kind in {"verification", "review"}:
+        envelope["agentId"] = f"independent-{kind}"
+    run = orchestrator.start_run(
+        unit_id,
+        kind,
+        envelope,
+        event_key=f"test-{kind}-{len(orchestrator.get(unit_id).runs)}",
+        timestamp="2026-08-15T06:00:00Z",
+    )
+    orchestrator.finish_run(
+        unit_id,
+        run.run_id,
+        result=result,
+        timestamp="2026-08-15T06:00:00Z",
+        commit_sha=head,
+    )
+
+
+def test_verification_requires_current_recorded_head() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.VERIFYING)
+
+    def advance(event: str, head: str):
+        return driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:01:00Z",
+            event_key=event,
+            autonomy=_autonomy_ready(),
+            verification=StageResult.PASSED,
+            candidate_head=head,
+        )
+
+    assert not advance("missing-verifier", "a" * 40).advanced
+    _record_stage(orchestrator, unit_id, "verification", "b" * 40)
+    assert not advance("wrong-verification-head", "a" * 40).advanced
+    assert not advance("wrong-candidate-head", "b" * 40).advanced
+    _record_stage(orchestrator, unit_id, "verification", "a" * 40, result="failed")
+    assert not advance("failed-verifier", "a" * 40).advanced
+    _record_stage(orchestrator, unit_id, "verification", "a" * 40)
+    assert advance("verified", "a" * 40).to_state is WorkUnitState.REVIEWING
+
+
+def test_review_requires_current_recorded_head() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.REVIEWING)
+
+    def advance(event: str, head: str):
+        return driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:01:00Z",
+            event_key=event,
+            autonomy=_autonomy_ready(),
+            review=StageResult.PASSED,
+            candidate_head=head,
+        )
+
+    assert not advance("missing-review", "a" * 40).advanced
+    _record_stage(orchestrator, unit_id, "review", "b" * 40)
+    assert not advance("wrong-review-head", "a" * 40).advanced
+    _record_stage(orchestrator, unit_id, "review", "a" * 40, result="failed")
+    assert not advance("failed-review", "a" * 40).advanced
+    _record_stage(orchestrator, unit_id, "review", "a" * 40)
+    assert advance("reviewed", "a" * 40).to_state is WorkUnitState.READY_FOR_HUMAN_MERGE
