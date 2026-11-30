@@ -100,6 +100,7 @@ def test_plan_rejects_invalid_identity_and_missing_default_scope(policy_file: Pa
             write_paths=(),
         )
 
+
 def test_plan_factory_cli_matches_library(policy_file: Path, tmp_path: Path, capsys) -> None:
     output = tmp_path / "plan.json"
     args = [
