@@ -42,12 +42,10 @@ def test_default_plan_is_bound_to_issue_and_revision(policy_file: Path) -> None:
     unit = first["units"][0]
     assert unit["writePaths"] == ["src/one.py"]
     assert unit["stages"] == ["context", "implement", "verify", "review"]
-    assert first["planDigest"] != default_factory_plan(
-        policy, **(options | {"request_digest": "b" * 64})
-    )["planDigest"]
-    assert first["planDigest"] != default_factory_plan(
-        policy, **(options | {"issue_number": 121})
-    )["planDigest"]
+    changed_revision = default_factory_plan(policy, **(options | {"request_digest": "b" * 64}))
+    assert first["planDigest"] != changed_revision["planDigest"]
+    changed_issue = default_factory_plan(policy, **(options | {"issue_number": 121}))
+    assert first["planDigest"] != changed_issue["planDigest"]
 
 
 def test_plan_reuses_validated_graph_and_preserves_dependencies(policy_file: Path) -> None:
@@ -73,7 +71,10 @@ def test_plan_reuses_validated_graph_and_preserves_dependencies(policy_file: Pat
 def test_plan_does_not_bypass_graph_validation(policy_file: Path, units) -> None:
     with pytest.raises(WorkGraphError):
         build_factory_plan(
-            load_policy(policy_file), units, issue_number=120, request_digest=REQUEST
+            load_policy(policy_file),
+            units,
+            issue_number=120,
+            request_digest=REQUEST,
         )
 
 
@@ -82,7 +83,10 @@ def test_plan_rejects_invalid_identity_and_missing_default_scope(policy_file: Pa
     for number, digest in ((0, REQUEST), (True, REQUEST), (120, "invalid")):
         with pytest.raises(WorkGraphError):
             build_factory_plan(
-                policy, (_unit("alpha"),), issue_number=number, request_digest=digest
+                policy,
+                (_unit("alpha"),),
+                issue_number=number,
+                request_digest=digest,
             )
     with pytest.raises(WorkGraphError, match="write scope"):
         default_factory_plan(
