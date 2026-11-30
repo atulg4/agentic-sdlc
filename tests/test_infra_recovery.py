@@ -424,3 +424,41 @@ def test_untrusted_log_text_cannot_truncate_the_durable_retry_marker() -> None:
     assert comment.count("-->") == 1
     restored = retry_state_from_comments([_comment(comment)])
     assert restored.attempts("atulg4/agentic-sdlc", 129, 456, HEAD) == 3
+
+
+def test_credential_shaped_diagnostics_are_withheld_before_persistence() -> None:
+    cases = (
+        ("Authorization: Bearer example-not-a-real-token", "example-not-a-real-token"),
+        ("api_key=example-key", "example-key"),
+        ('"client_secret": "example secret with spaces"', "example secret with spaces"),
+        ("PASSWORD = example-password", "example-password"),
+        ("access_token:\nexample-on-next-line", "example-on-next-line"),
+        ("failed with ghp_exampleplaceholder123", "ghp_exampleplaceholder123"),
+        ("prefix " + "x" * 490 + " API_KEY=example-at-cutoff", "example-at-cutoff"),
+        ("Authorization: Basic example-encoded-value", "example-encoded-value"),
+    )
+    for diagnostic, sensitive_value in cases:
+        state = RetryState({RetryState.key("atulg4/agentic-sdlc", 129, 456, HEAD): {"attempts": 3}})
+        decision = decide_retry(
+            repository="atulg4/agentic-sdlc",
+            pull_request_number=129,
+            run_id=456,
+            head_sha=HEAD,
+            current_head_sha=HEAD,
+            failure_class=FailureClass.TRANSIENT_INFRASTRUCTURE,
+            state=state,
+            max_attempts=3,
+            event_key="run-456-attempt-4",
+            last_error_summary=diagnostic,
+        )
+        assert decision.blocker is not None
+        summary = decision.blocker["lastErrorSummary"]
+        assert summary == "[REDACTED] credential-like diagnostic withheld"
+        assert sensitive_value not in json.dumps(decision.as_dict())
+        comment = render_retry_comment(
+            decision, event_key="run-456-attempt-4", timestamp="2026-08-25T12:00:00Z"
+        )
+        assert sensitive_value not in comment
+        restored = retry_state_from_comments([_comment(comment)])
+        key = RetryState.key("atulg4/agentic-sdlc", 129, 456, HEAD)
+        assert restored.as_dict()["records"][key]["blocker"]["lastErrorSummary"] == summary
