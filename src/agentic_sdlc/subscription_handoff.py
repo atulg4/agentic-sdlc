@@ -38,6 +38,7 @@ def prepare_handoff(
     issue: int,
     base: str,
     expected_sha256: str,
+    max_patch_bytes: int,
     gh: GhRunner,
     ttl_minutes: int = DEFAULT_TTL_MINUTES,
 ) -> Handoff:
@@ -47,8 +48,8 @@ def prepare_handoff(
     proposal_run_dir before invoking the worker, configure the existing lease trust,
     and keep root outside all worker-writable locations. The expected digest must
     come from the original trusted capture record, not from re-reading the staged
-    manifest. The returned files remain
-    in that trusted storage until uploaded. This function never claims a new lease,
+    manifest. The size limit must come from trusted base policy. The returned
+    files remain in that trusted storage until uploaded. This function never claims a new lease,
     starts a worker, uploads an artifact, or grants publication authority.
     """
     _positive(run_attempt)
@@ -58,6 +59,8 @@ def prepare_handoff(
         raise ArtifactError("handoff requires the exact base commit")
     if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise ArtifactError("handoff requires the original capture digest")
+    if type(max_patch_bytes) is not int or max_patch_bytes < 1:
+        raise ArtifactError("handoff requires a positive policy patch byte limit")
     run_dir = proposal_run_dir(root, run_id=run_id, issue=issue)
     proposal = run_dir / "proposal"
     for directory in (root, run_dir.parent, run_dir, proposal):
@@ -68,6 +71,9 @@ def prepare_handoff(
     for file in (patch, manifest):
         if file.is_symlink() or not file.is_file():
             raise ArtifactError("saved proposal must contain regular patch and manifest files")
+    # Check the actual file before hashing it or touching the publishing lease.
+    if not 0 < patch.stat().st_size <= max_patch_bytes:
+        raise ArtifactError("saved proposal is empty or exceeds the policy patch byte limit")
     verified = verify_manifest(
         patch,
         manifest,
@@ -75,8 +81,8 @@ def prepare_handoff(
         expected_request_number=issue,
         expected_base_sha=base,
     )
-    if verified["patchBytes"] < 1:
-        raise ArtifactError("saved proposal is empty")
+    if not 0 < verified["patchBytes"] <= max_patch_bytes:
+        raise ArtifactError("saved proposal is empty or exceeds the policy patch byte limit")
     if verified["patchSha256"] != expected_sha256:
         raise ArtifactError("saved proposal does not match the original capture digest")
     renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)

@@ -36,6 +36,7 @@ def prepare(root, **overrides):
         "issue": ISSUE,
         "base": BASE,
         "expected_sha256": DIGEST,
+        "max_patch_bytes": 1024,
         "gh": object(),
     }
     return prepare_handoff(root, **(options | overrides))
@@ -72,6 +73,8 @@ def test_same_run_handoff_and_retry(tmp_path, saved):
         {"base": "b" * 40},
         {"expected_sha256": "0" * 64},
         {"expected_sha256": "malformed"},
+        {"max_patch_bytes": 0},
+        {"max_patch_bytes": True},
     ],
 )
 def test_wrong_identity_never_renews(tmp_path, saved, overrides):
@@ -128,3 +131,21 @@ def test_replaced_pair_cannot_override_capture_digest(tmp_path, saved):
     ):
         prepare(tmp_path, run_attempt=2)
     renew.assert_not_called()
+
+
+def test_oversized_saved_patch_stops_before_hash_or_lease(tmp_path, saved):
+    with (
+        patch("agentic_sdlc.subscription_handoff.verify_manifest") as verify,
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="policy patch byte limit"),
+    ):
+        prepare(tmp_path, max_patch_bytes=len(b"saved patch") - 1)
+    verify.assert_not_called()
+    renew.assert_not_called()
+
+
+def test_patch_at_policy_limit_is_eligible(tmp_path, saved):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        result = prepare(tmp_path, max_patch_bytes=len(b"saved patch"))
+    renew.assert_called_once()
+    assert result.patch_sha256 == DIGEST
