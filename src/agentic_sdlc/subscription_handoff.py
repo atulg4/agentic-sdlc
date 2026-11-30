@@ -67,7 +67,9 @@ def reserve_cloud_capture(
         try:
             directory.mkdir(mode=0o700)
         except FileExistsError as error:
-            raise ArtifactError("cloud capture already reserved; reconcile before resume") from error
+            raise ArtifactError(
+                "cloud capture already reserved; reconcile before resume"
+            ) from error
     # Ensure the reservation is durable before returning it to the coordinator.
     for path in (directory, directory.parent, root):
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
