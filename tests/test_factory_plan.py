@@ -161,3 +161,62 @@ def test_plan_factory_cli_rejects_invalid_identity(
     assert result == 2
     assert "ERROR:" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_expand_factory_plan_replays_after_restore(policy_file: Path) -> None:
+    from agentic_sdlc.factory_plan import expand_factory_plan
+    from agentic_sdlc.orchestration import Orchestrator
+
+    policy = load_policy(policy_file)
+    alpha = _unit("alpha", concurrency_group="backend")
+    beta = _unit("beta", depends_on=("alpha",), concurrency_group="backend")
+    plan = build_factory_plan(policy, (beta, alpha), issue_number=120, request_digest=REQUEST)
+    engine = Orchestrator()
+    ids = expand_factory_plan(engine, policy, plan, timestamp="2026-11-30T12:00:00Z")
+    assert len(ids) == 2
+    assert engine.get(ids["beta"]).depends_on == (ids["alpha"],)
+    assert engine.get(ids["alpha"]).concurrency_group == "backend"
+    assert engine.get(ids["beta"]).concurrency_group == "backend"
+    assert engine.get(ids["alpha"]).state.value == "intake"
+    restored = Orchestrator.from_dict(engine.as_dict())
+    before = restored.as_dict()
+    assert expand_factory_plan(
+        restored, policy, plan, timestamp="2026-11-30T13:00:00Z"
+    ) == ids
+    assert restored.as_dict() == before
+
+    revised = build_factory_plan(policy, (alpha, beta), issue_number=120, request_digest="b" * 64)
+    other = expand_factory_plan(restored, policy, revised, timestamp="2026-11-30T13:00:00Z")
+    assert set(other.values()).isdisjoint(ids.values())
+
+
+def test_expand_rejects_mutated_plan_before_creating_units(policy_file: Path) -> None:
+    from agentic_sdlc.factory_plan import expand_factory_plan
+    from agentic_sdlc.orchestration import Orchestrator
+
+    policy = load_policy(policy_file)
+    plan = build_factory_plan(policy, (_unit("alpha"),), issue_number=120, request_digest=REQUEST)
+    plan["units"][0]["writePaths"] = ["src/changed.py"]
+    engine = Orchestrator()
+    before = engine.as_dict()
+    with pytest.raises(WorkGraphError):
+        expand_factory_plan(engine, policy, plan, timestamp="2026-11-30T12:00:00Z")
+    assert engine.as_dict() == before
+
+
+def test_expand_rejects_conflicting_existing_unit_before_any_creation(policy_file: Path) -> None:
+    from agentic_sdlc.factory_plan import expand_factory_plan
+    from agentic_sdlc.orchestration import Orchestrator
+
+    policy = load_policy(policy_file)
+    plan = build_factory_plan(
+        policy, (_unit("alpha"), _unit("beta")), issue_number=120, request_digest=REQUEST
+    )
+    timestamp = "2026-11-30T12:00:00Z"
+    ids = expand_factory_plan(Orchestrator(), policy, plan, timestamp=timestamp)
+    engine = Orchestrator()
+    engine.create_unit(ids["beta"], event_key="unrelated", timestamp=timestamp)
+    before = engine.as_dict()
+    with pytest.raises(WorkGraphError):
+        expand_factory_plan(engine, policy, plan, timestamp=timestamp)
+    assert engine.as_dict() == before
