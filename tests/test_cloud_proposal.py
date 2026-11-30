@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import shutil
+import subprocess
 
 import pytest
 
 from agentic_sdlc import cloud_proposal
-from agentic_sdlc.artifact import ArtifactError
+from agentic_sdlc.artifact import ArtifactError, verify_manifest
 from agentic_sdlc.cli import main
 from agentic_sdlc.cloud_proposal import import_cloud_proposal
 
@@ -260,3 +262,54 @@ def test_local_delivery_state_blocks_cloud_import(tmp_path, name, resume):
         assert {f.name: f.read_bytes() for f in proposal.iterdir()} == before
     else:
         assert not proposal.exists()
+
+def test_exported_git_patch_round_trip_after_worker_loss(tmp_path):
+    # An actual binary Git diff, not just a byte fixture, must survive export,
+    # worker removal, resume and independent reconstruction at the exact base.
+    worker = tmp_path / "worker"
+    worker.mkdir()
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", *args], cwd=directory)
+
+    git(worker, "init", "-q")
+    (worker / "remove.txt").write_text("old content\n")
+    (worker / "change.txt").write_text("before\n")
+    git(worker, "add", ".")
+    git(
+        worker, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"
+    )
+    base = git(worker, "rev-parse", "HEAD").decode().strip()
+    verifier = tmp_path / "verifier"
+    git(tmp_path, "clone", "-q", str(worker), str(verifier))
+    (worker / "remove.txt").unlink()
+    (worker / "change.txt").write_text("after\n")
+    (worker / "binary").write_bytes(b"\x00\xffnew")
+    git(worker, "add", "--all")
+    expected_tree = git(worker, "write-tree")
+    exported = git(worker, "diff", "--cached", "--binary", "--full-index", base)
+    digest = hashlib.sha256(exported).hexdigest()
+    run = tmp_path / "run"
+    run.mkdir()
+    identity = {"base": base, "expected_sha256": digest, "max_patch_bytes": 65536}
+    captured = recover(run, patch=exported, **identity)
+    shutil.rmtree(worker)
+    del exported
+
+    assert recover(run, patch=None, **identity) == captured
+    proposal = run / "proposal"
+    patch_file = proposal / "change.patch"
+    manifest = verify_manifest(
+        patch_file,
+        proposal / "manifest.json",
+        expected_base_sha=base,
+        expected_repository="owner/project",
+        expected_request_number=42,
+    )
+    assert manifest["patchSha256"] == digest
+    git(verifier, "apply", "--index", "--check", str(patch_file))
+    git(verifier, "apply", "--index", str(patch_file))
+    assert git(verifier, "write-tree") == expected_tree
+    assert (verifier / "binary").read_bytes() == b"\x00\xffnew"
+    assert not (verifier / "remove.txt").exists()
+    assert (verifier / "change.txt").read_text() == "after\n"
