@@ -8,6 +8,7 @@ Claude Max OAuth stages and for repository-protected merge operations.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -69,6 +70,27 @@ class AutonomousLifecycleDriver:
         unit = self._orchestrator.get(unit_id)
         return LifecycleAdvance(unit_id, unit.state, unit.state, False, reason)
 
+    def _worker_outcome_matches(
+        self,
+        unit_id: str,
+        kind: str,
+        outcome: StageResult,
+        candidate_head: str,
+    ) -> bool:
+        """Require the current recorded worker result, not an event's assertion alone."""
+        unit = self._orchestrator.get(unit_id)
+        run = next((run for run in reversed(unit.runs) if run.kind == kind), None)
+        if run is None or run.repair_cycle != unit.repair_count or not run.finished_at:
+            return False
+        if outcome is StageResult.FAILED:
+            return run.result == "failed"
+        return (
+            outcome is StageResult.PASSED
+            and run.result == "succeeded"
+            and re.fullmatch(r"[0-9a-f]{40}", candidate_head) is not None
+            and run.commit_sha == candidate_head
+        )
+
     def advance(
         self,
         unit_id: str,
@@ -82,11 +104,14 @@ class AutonomousLifecycleDriver:
         verification: StageResult = StageResult.PENDING,
         review: StageResult = StageResult.PENDING,
         repair: StageResult = StageResult.PENDING,
+        candidate_head: str = "",
     ) -> LifecycleAdvance:
         """Advance one state from trusted evidence, or return a waiting decision.
 
         Context success must be supplied at both approval and dispatch. This
         driver does not build or validate context packets or launch a worker.
+        Successful implementation and repair require a finished run whose
+        recorded commit matches the caller's current trusted candidate head.
         """
 
         unit = self._orchestrator.get(unit_id)
@@ -158,6 +183,10 @@ class AutonomousLifecycleDriver:
             # the start and enforce concurrency before entering IMPLEMENTING.
             return self._waiting(unit_id, "waiting for recorded implementation worker start")
         if state is WorkUnitState.IMPLEMENTING:
+            if implementation in {StageResult.PASSED, StageResult.FAILED} and not (
+                self._worker_outcome_matches(unit_id, "implementation", implementation, candidate_head)
+            ):
+                return self._waiting(unit_id, "waiting for matching recorded implementation result")
             if implementation is StageResult.PASSED:
                 return self._transition(
                     unit_id,
@@ -231,6 +260,10 @@ class AutonomousLifecycleDriver:
             # start_run enforces the repair budget and records the cycle.
             return self._waiting(unit_id, "waiting for recorded repair worker start")
         if state is WorkUnitState.REPAIRING:
+            if repair in {StageResult.PASSED, StageResult.FAILED} and not (
+                self._worker_outcome_matches(unit_id, "repair", repair, candidate_head)
+            ):
+                return self._waiting(unit_id, "waiting for matching recorded repair result")
             if repair is StageResult.PASSED:
                 return self._transition(
                     unit_id,
