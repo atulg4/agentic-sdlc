@@ -2458,6 +2458,16 @@ def _require_attested_envelope(envelope, key: bytes, *, unit: str, kind: str) ->
 
 
 def _orchestrate(args: argparse.Namespace) -> int:
+    if args.action == "expand-plan":
+        if not args.plan or not args.config:
+            raise OrchestrationError("expand-plan requires --plan and --config")
+        if args.unit or args.status_output:
+            raise OrchestrationError("expand-plan does not accept --unit or --status-output")
+    elif not args.unit:
+        raise OrchestrationError("--unit is required for this orchestration action")
+    elif args.plan or args.config:
+        raise OrchestrationError("--plan and --config are only for expand-plan")
+
     state_path = Path(args.state)
     key = _resolve_attestation_key(args)
     if state_path.is_file():
@@ -2479,7 +2489,12 @@ def _orchestrate(args: argparse.Namespace) -> int:
     else:
         engine = Orchestrator(max_repair_cycles=args.max_repair_cycles)
 
-    if args.action == "create":
+    if args.action == "expand-plan":
+        from .factory_plan import expand_factory_plan
+
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        expand_factory_plan(engine, load_policy(args.config), plan, timestamp=args.timestamp)
+    elif args.action == "create":
         engine.create_unit(
             args.unit,
             event_key=args.event_key,
@@ -4595,11 +4610,21 @@ def build_parser() -> argparse.ArgumentParser:
     orchestrate = commands.add_parser("orchestrate")
     orchestrate.add_argument(
         "--action",
-        choices=("create", "transition", "start-run", "finish-run", "verification", "review"),
+        choices=(
+            "create",
+            "expand-plan",
+            "transition",
+            "start-run",
+            "finish-run",
+            "verification",
+            "review",
+        ),
         required=True,
     )
     orchestrate.add_argument("--state", required=True)
-    orchestrate.add_argument("--unit", required=True)
+    orchestrate.add_argument("--unit", help="required for actions other than expand-plan")
+    orchestrate.add_argument("--config", help="trusted project policy for expand-plan")
+    orchestrate.add_argument("--plan", help="factory plan JSON for intake-only expansion")
     orchestrate.add_argument("--event-key", default="")
     orchestrate.add_argument("--timestamp", required=True)
     orchestrate.add_argument("--to")
