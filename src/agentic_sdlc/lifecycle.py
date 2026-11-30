@@ -154,13 +154,9 @@ class AutonomousLifecycleDriver:
                 reason="implementation dispatch authorized by context and current policy",
             )
         if state is WorkUnitState.DISPATCHED:
-            return self._transition(
-                unit_id,
-                WorkUnitState.IMPLEMENTING,
-                timestamp=timestamp,
-                event_key=event_key,
-                reason="implementation stage started",
-            )
+            # The execution adapter must use Orchestrator.start_run to record
+            # the start and enforce concurrency before entering IMPLEMENTING.
+            return self._waiting(unit_id, "waiting for recorded implementation worker start")
         if state is WorkUnitState.IMPLEMENTING:
             if implementation is StageResult.PASSED:
                 return self._transition(
@@ -232,13 +228,8 @@ class AutonomousLifecycleDriver:
                 )
             return self._waiting(unit_id, "waiting for independent review")
         if state is WorkUnitState.REPAIR_NEEDED:
-            return self._transition(
-                unit_id,
-                WorkUnitState.REPAIRING,
-                timestamp=timestamp,
-                event_key=event_key,
-                reason="bounded repair cycle started",
-            )
+            # start_run enforces the repair budget and records the cycle.
+            return self._waiting(unit_id, "waiting for recorded repair worker start")
         if state is WorkUnitState.REPAIRING:
             if repair is StageResult.PASSED:
                 return self._transition(
