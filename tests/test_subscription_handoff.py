@@ -8,7 +8,11 @@ import pytest
 
 from agentic_sdlc.artifact import ArtifactError, create_manifest, write_manifest
 from agentic_sdlc.leases import Lease, LeaseError
-from agentic_sdlc.subscription_handoff import prepare_handoff, proposal_run_dir
+from agentic_sdlc.subscription_handoff import (
+    prepare_handoff,
+    proposal_run_dir,
+    reserve_cloud_capture,
+)
 
 REPO = "owner/project"
 BASE = "a" * 40
@@ -149,3 +153,53 @@ def test_patch_at_policy_limit_is_eligible(tmp_path, saved):
         result = prepare(tmp_path, max_patch_bytes=len(b"saved patch"))
     renew.assert_called_once()
     assert result.patch_sha256 == DIGEST
+
+
+def reserve(root, **overrides):
+    options = {"run_id": RUN, "repository": REPO, "issue": ISSUE, "gh": object()}
+    return reserve_cloud_capture(root, **(options | overrides))
+
+
+def test_reserve_cloud_capture_requires_existing_lease(tmp_path):
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        pytest.raises(LeaseError),
+    ):
+        reserve(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_reserve_cloud_capture_and_resume(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        directory = reserve(tmp_path)
+        assert directory == proposal_run_dir(tmp_path, run_id=RUN, issue=ISSUE)
+        assert directory.is_dir()
+        assert directory.stat().st_mode & 0o077 == 0
+        with pytest.raises(ArtifactError, match="already reserved"):
+            reserve(tmp_path)
+        assert reserve(tmp_path, resume=True) == directory
+    assert renew.call_count == 2
+    assert all(call.kwargs["session"] == "run-123" for call in renew.call_args_list)
+
+
+def test_reservation_missing_on_resume_does_not_renew(tmp_path):
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="no reserved"),
+    ):
+        reserve(tmp_path, resume=True)
+    renew.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_reservation_refuses_symlinked_run_parent(tmp_path):
+    destination = tmp_path / "other"
+    destination.mkdir()
+    (tmp_path / "run-123").symlink_to(destination, target_is_directory=True)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError),
+    ):
+        reserve(tmp_path)
+    renew.assert_not_called()
+    assert list(destination.iterdir()) == []
