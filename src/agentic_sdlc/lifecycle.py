@@ -91,6 +91,50 @@ class AutonomousLifecycleDriver:
             and run.commit_sha == candidate_head
         )
 
+    def _candidate_stage_matches(
+        self,
+        unit_id: str,
+        kind: str,
+        outcome: StageResult,
+        candidate_head: str,
+    ) -> bool:
+        """Require current-cycle, head-bound evidence in worker/verify/review order."""
+        unit = self._orchestrator.get(unit_id)
+        if re.fullmatch(r"[0-9a-f]{40}", candidate_head) is None:
+            return False
+        worker_kind = "repair" if unit.repair_count else "implementation"
+        worker = next((run for run in reversed(unit.runs) if run.kind == worker_kind), None)
+        if (
+            worker is None
+            or worker.repair_cycle != unit.repair_count
+            or not worker.finished_at
+            or worker.result != "succeeded"
+            or worker.commit_sha != candidate_head
+        ):
+            return False
+        stage = next((run for run in reversed(unit.runs) if run.kind == kind), None)
+        expected = "failed" if outcome is StageResult.FAILED else "succeeded"
+        if (
+            stage is None
+            or stage.repair_cycle != unit.repair_count
+            or not stage.finished_at
+            or stage.result != expected
+            or stage.commit_sha != candidate_head
+            or unit.runs.index(stage) <= unit.runs.index(worker)
+        ):
+            return False
+        if kind == "review":
+            if not self._candidate_stage_matches(
+                unit_id, "verification", StageResult.PASSED, candidate_head
+            ):
+                return False
+            verifier = next(run for run in reversed(unit.runs) if run.kind == "verification")
+            return (
+                stage.agent_id != worker.agent_id
+                and unit.runs.index(stage) > unit.runs.index(verifier)
+            )
+        return True
+
     def advance(
         self,
         unit_id: str,
@@ -112,6 +156,9 @@ class AutonomousLifecycleDriver:
         driver does not build or validate context packets or launch a worker.
         Successful implementation and repair require a finished run whose
         recorded commit matches the caller's current trusted candidate head.
+        Verification and review must also be recorded against that head and
+        repair cycle. Review outcomes remain trusted caller inputs: the
+        external role-aware acceptance gate is responsible for deriving them.
         """
 
         unit = self._orchestrator.get(unit_id)
@@ -206,8 +253,14 @@ class AutonomousLifecycleDriver:
                     reason="implementation failed",
                 )
             return self._waiting(unit_id, "waiting for implementation result")
-        if state is WorkUnitState.VERIFYING:
-            if verification is StageResult.PASSED:
+        if state in {WorkUnitState.VERIFYING, WorkUnitState.RE_REVIEWING}:
+            if verification in {StageResult.PASSED, StageResult.FAILED} and not (
+                self._candidate_stage_matches(
+                    unit_id, "verification", verification, candidate_head
+                )
+            ):
+                return self._waiting(unit_id, "waiting for matching recorded verification")
+            if state is WorkUnitState.VERIFYING and verification is StageResult.PASSED:
                 return self._transition(
                     unit_id,
                     WorkUnitState.REVIEWING,
@@ -231,8 +284,13 @@ class AutonomousLifecycleDriver:
                     event_key=event_key,
                     reason="deterministic verification failed; bounded repair required",
                 )
-            return self._waiting(unit_id, "waiting for deterministic verification")
+            if state is WorkUnitState.VERIFYING:
+                return self._waiting(unit_id, "waiting for deterministic verification")
         if state in {WorkUnitState.REVIEWING, WorkUnitState.RE_REVIEWING}:
+            if review is not StageResult.PENDING and not self._candidate_stage_matches(
+                unit_id, "review", review, candidate_head
+            ):
+                return self._waiting(unit_id, "waiting for matching verified independent review")
             if review is StageResult.PASSED:
                 return self._transition(
                     unit_id,
@@ -242,6 +300,14 @@ class AutonomousLifecycleDriver:
                     reason="independent review approved exact verified change",
                 )
             if review is StageResult.CHANGES_REQUESTED:
+                if unit.repair_count >= self._orchestrator.max_repair_cycles:
+                    return self._transition(
+                        unit_id,
+                        WorkUnitState.BLOCKED,
+                        timestamp=timestamp,
+                        event_key=event_key,
+                        reason="independent review requested changes; repair budget exhausted",
+                    )
                 return self._transition(
                     unit_id,
                     WorkUnitState.REPAIR_NEEDED,
