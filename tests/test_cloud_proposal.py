@@ -263,6 +263,7 @@ def test_local_delivery_state_blocks_cloud_import(tmp_path, name, resume):
     else:
         assert not proposal.exists()
 
+
 def test_exported_git_patch_round_trip_after_worker_loss(tmp_path):
     # An actual binary Git diff, not just a byte fixture, must survive export,
     # worker removal, resume and independent reconstruction at the exact base.
