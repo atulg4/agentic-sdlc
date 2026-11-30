@@ -218,3 +218,65 @@ def test_expand_rejects_conflicting_existing_unit_before_any_creation(policy_fil
     with pytest.raises(WorkGraphError):
         expand_factory_plan(engine, policy, plan, timestamp=timestamp)
     assert engine.as_dict() == before
+
+
+def test_orchestrate_expand_plan_cli_persists_intake_and_replays(
+    policy_file: Path, tmp_path: Path
+) -> None:
+    policy = load_policy(policy_file)
+    alpha = _unit("alpha", concurrency_group="backend")
+    beta = _unit("beta", depends_on=("alpha",), concurrency_group="backend")
+    plan = build_factory_plan(policy, (beta, alpha), issue_number=120, request_digest=REQUEST)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    state = tmp_path / "state.json"
+    args = [
+        "orchestrate",
+        "--action",
+        "expand-plan",
+        "--state",
+        str(state),
+        "--config",
+        str(policy_file),
+        "--plan",
+        str(plan_file),
+        "--timestamp",
+        "2026-11-30T12:00:00Z",
+    ]
+    assert main(args) == 0
+    before = state.read_bytes()
+    units = json.loads(before)["units"]
+    assert len(units) == 2
+    prefix = f"factory:{plan['issueNumber']}:{plan['planDigest']}"
+    assert units[f"{prefix}:beta"]["dependsOn"] == [f"{prefix}:alpha"]
+    for unit in units.values():
+        assert unit["state"] == "intake"
+        assert unit["concurrencyGroup"] == "backend"
+        assert unit["runs"] == []
+    assert main([*args[:-1], "2026-11-30T13:00:00Z"]) == 0
+    assert state.read_bytes() == before
+
+    plan["units"][0]["writePaths"] = ["src/changed.py"]
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    assert main(args) == 2
+    assert state.read_bytes() == before
+
+
+def test_orchestrate_expand_plan_cli_requires_inputs(
+    policy_file: Path, tmp_path: Path, capsys
+) -> None:
+    state = tmp_path / "state.json"
+    args = [
+        "orchestrate",
+        "--action",
+        "expand-plan",
+        "--state",
+        str(state),
+        "--timestamp",
+        "2026-11-30T12:00:00Z",
+        "--config",
+        str(policy_file),
+    ]
+    assert main(args) == 2
+    assert "--plan" in capsys.readouterr().err
+    assert not state.exists()
