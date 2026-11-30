@@ -331,6 +331,21 @@ def _validate_task(args: argparse.Namespace) -> int:
     return 0 if decision.allowed else 2
 
 
+def _plan_factory(args: argparse.Namespace) -> int:
+    from .factory_plan import default_factory_plan
+
+    plan = default_factory_plan(
+        load_policy(args.config),
+        issue_number=args.issue,
+        request_digest=args.request_digest,
+        mission_id=args.mission_id,
+        mission_version=args.mission_version,
+        write_paths=tuple(args.write_path),
+    )
+    _write(plan, args.output)
+    return 0
+
+
 def _evaluate_diff(args: argparse.Namespace) -> int:
     paths = tuple(Path(args.paths_file).read_text(encoding="utf-8").splitlines())
     decision = evaluate_diff(
@@ -4157,6 +4172,18 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--mode", choices=("plan", "implement", "review"), default="plan")
     validate.add_argument("--output")
     validate.set_defaults(handler=_validate_task)
+
+    factory_plan = commands.add_parser(
+        "plan-factory", help="emit an offline plan, not execution authorization"
+    )
+    factory_plan.add_argument("--config", required=True)
+    factory_plan.add_argument("--issue", type=int, required=True)
+    factory_plan.add_argument("--request-digest", required=True)
+    factory_plan.add_argument("--mission-id", required=True)
+    factory_plan.add_argument("--mission-version", required=True)
+    factory_plan.add_argument("--write-path", action="append", required=True)
+    factory_plan.add_argument("--output")
+    factory_plan.set_defaults(handler=_plan_factory)
 
     diff = commands.add_parser("evaluate-diff")
     diff.add_argument("--config", required=True)
