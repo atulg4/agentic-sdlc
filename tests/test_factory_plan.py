@@ -180,9 +180,7 @@ def test_expand_factory_plan_replays_after_restore(policy_file: Path) -> None:
     assert engine.get(ids["alpha"]).state.value == "intake"
     restored = Orchestrator.from_dict(engine.as_dict())
     before = restored.as_dict()
-    assert expand_factory_plan(
-        restored, policy, plan, timestamp="2026-11-30T13:00:00Z"
-    ) == ids
+    assert expand_factory_plan(restored, policy, plan, timestamp="2026-11-30T13:00:00Z") == ids
     assert restored.as_dict() == before
 
     revised = build_factory_plan(policy, (alpha, beta), issue_number=120, request_digest="b" * 64)
