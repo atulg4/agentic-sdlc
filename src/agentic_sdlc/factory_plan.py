@@ -41,8 +41,7 @@ def build_factory_plan(
         "requestDigest": request_digest,
         "order": list(graph.order),
         "units": [
-            {**graph.get(unit_id).as_dict(), "stages": list(_STAGES)}
-            for unit_id in graph.order
+            {**graph.get(unit_id).as_dict(), "stages": list(_STAGES)} for unit_id in graph.order
         ],
     }
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
