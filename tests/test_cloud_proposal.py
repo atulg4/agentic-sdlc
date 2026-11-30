@@ -237,3 +237,26 @@ def test_resume_cannot_create_or_replace_proposal(tmp_path):
     with pytest.raises(ArtifactError):
         recover(tmp_path, patch=None)
     assert patch_file.read_bytes() == b"corrupt"
+
+
+@pytest.mark.parametrize("name", ["request.json", "turn", "objects.git"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_local_delivery_state_blocks_cloud_import(tmp_path, name, resume):
+    # These names belong to the local subscription delivery adapter, not the
+    # cloud import. A partially completed local attempt must be reconciled.
+    if resume:
+        recover(tmp_path)
+    marker = tmp_path / name
+    if name == "request.json":
+        marker.write_text("{}")
+    else:
+        marker.mkdir()
+    proposal = tmp_path / "proposal"
+    before = {f.name: f.read_bytes() for f in proposal.iterdir()} if resume else {}
+    with pytest.raises(ArtifactError, match="local subscription delivery"):
+        recover(tmp_path, patch=None if resume else PATCH)
+    assert marker.exists()
+    if resume:
+        assert {f.name: f.read_bytes() for f in proposal.iterdir()} == before
+    else:
+        assert not proposal.exists()
