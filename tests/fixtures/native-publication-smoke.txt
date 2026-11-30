@@ -1,0 +1,2 @@
+Native Codex publication smoke test, 2026-11-28.
+worker-proof: 97ae9525-069d-4d24-9414-92b62e0e7497
