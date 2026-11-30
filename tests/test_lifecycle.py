@@ -345,9 +345,7 @@ def test_context_is_required_before_implementation_dispatch(state: WorkUnitState
 
 @pytest.mark.parametrize("state", [WorkUnitState.PLANNED, WorkUnitState.APPROVED])
 @pytest.mark.parametrize("context", [StageResult.FAILED, StageResult.CHANGES_REQUESTED])
-def test_context_failure_blocks_before_dispatch(
-    state: WorkUnitState, context: StageResult
-) -> None:
+def test_context_failure_blocks_before_dispatch(state: WorkUnitState, context: StageResult) -> None:
     driver, orchestrator, unit_id = _driver_at(state)
 
     result = driver.advance(
