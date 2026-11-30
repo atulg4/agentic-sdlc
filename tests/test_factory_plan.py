@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agentic_sdlc.factory_plan import build_factory_plan, default_factory_plan
+from agentic_sdlc.policy import load_policy
+from agentic_sdlc.work_graph import WorkGraphError, WorkUnitSpec
+
+REQUEST = "a" * 64
+
+
+def _unit(key: str, **changes) -> WorkUnitSpec:
+    unit = WorkUnitSpec(
+        unit_id=key,
+        mission_id="implementation-worker",
+        mission_version="1.0.0",
+        output_artifact="patch",
+        write_paths=(f"src/{key}.py",),
+    )
+    return replace(unit, **changes)
+
+
+def test_default_plan_is_bound_to_issue_and_revision(policy_file: Path) -> None:
+    policy = load_policy(policy_file)
+    options = {
+        "issue_number": 120,
+        "request_digest": REQUEST,
+        "mission_id": "implementation-worker",
+        "mission_version": "1.0.0",
+        "write_paths": ("src/one.py",),
+    }
+    first = default_factory_plan(policy, **options)
+    assert first == default_factory_plan(policy, **options)
+    assert first["schemaVersion"] == 1
+    assert first["projectId"] == policy.project_id
+    assert first["issueNumber"] == 120
+    assert first["requestDigest"] == REQUEST
+    assert first["order"] == ["implement"]
+    unit = first["units"][0]
+    assert unit["writePaths"] == ["src/one.py"]
+    assert unit["stages"] == ["context", "implement", "verify", "review"]
+    assert first["planDigest"] != default_factory_plan(
+        policy, **(options | {"request_digest": "b" * 64})
+    )["planDigest"]
+    assert first["planDigest"] != default_factory_plan(
+        policy, **(options | {"issue_number": 121})
+    )["planDigest"]
+
+
+def test_plan_reuses_validated_graph_and_preserves_dependencies(policy_file: Path) -> None:
+    policy = load_policy(policy_file)
+    alpha = _unit("alpha", concurrency_group="backend")
+    beta = _unit("beta", depends_on=("alpha",), concurrency_group="backend")
+    first = build_factory_plan(policy, (beta, alpha), issue_number=120, request_digest=REQUEST)
+    second = build_factory_plan(policy, (alpha, beta), issue_number=120, request_digest=REQUEST)
+    assert first == second
+    assert first["order"] == ["alpha", "beta"]
+    assert first["units"][1]["dependsOn"] == ["alpha"]
+    assert first["units"][1]["concurrencyGroup"] == "backend"
+
+
+@pytest.mark.parametrize(
+    "units",
+    [
+        (_unit("alpha", depends_on=("beta",)), _unit("beta", depends_on=("alpha",))),
+        (_unit("alpha", depends_on=("absent",)),),
+        (_unit("alpha"), _unit("beta", write_paths=("src/alpha.py",))),
+    ],
+)
+def test_plan_does_not_bypass_graph_validation(policy_file: Path, units) -> None:
+    with pytest.raises(WorkGraphError):
+        build_factory_plan(load_policy(policy_file), units, issue_number=120, request_digest=REQUEST)
+
+
+def test_plan_rejects_invalid_identity_and_missing_default_scope(policy_file: Path) -> None:
+    policy = load_policy(policy_file)
+    for number, digest in ((0, REQUEST), (True, REQUEST), (120, "invalid")):
+        with pytest.raises(WorkGraphError):
+            build_factory_plan(policy, (_unit("alpha"),), issue_number=number, request_digest=digest)
+    with pytest.raises(WorkGraphError, match="write scope"):
+        default_factory_plan(
+            policy,
+            issue_number=120,
+            request_digest=REQUEST,
+            mission_id="implementation-worker",
+            mission_version="1.0.0",
+            write_paths=(),
+        )
