@@ -143,3 +143,25 @@ has gone. If the turn already completed and collection was interrupted, it can c
 from the original checkout. Preserve that checkout until the proposal exists. An
 ambiguous worker state requires reconciliation. Repeated calls never launch a second
 worker for the same run directory. Separate run directories still require issue leases.
+
+### Pass a captured proposal to the reusable verifier
+
+An owner-controlled caller can continue an approved subscription worker in the same
+GitHub Actions run. Its trusted coordinator must already own the live issue lease as
+`run-${GITHUB_RUN_ID}` before starting the worker. Keep the worker separate from
+the coordinator's GitHub token and from the verification and publishing jobs.
+
+After capture, upload **only** `change.patch` and `manifest.json` at the root of a
+same-run artifact named `subscription-proposal-<issue>-<run_id>-<run_attempt>`.
+Pass the patch's SHA-256 from the trusted capture step as `proposal_sha256` and use
+`agent: saved-proposal` when calling `reusable-implement.yml`. Use the existing
+repository, immutable platform pin, issue number and publisher settings. No model
+credential or executor registry is required for the import.
+
+The reusable workflow checks approval and dependencies, renews that run's existing
+lease, and verifies the expected digest, repository, issue and base before handing
+the pair to its normal verifier. A different or expired lease, missing artifact or
+changed base stops the handoff. For a new attempt, the trusted caller must reconcile
+any existing PR and re-stage the original approved bytes for that attempt. The
+caller remains responsible for releasing its claim if capture or preparation stops
+before the reusable workflow takes over.
