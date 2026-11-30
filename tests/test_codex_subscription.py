@@ -306,6 +306,14 @@ def test_timeout_stops_child_after_client_exits(executor, worktree, tmp_path):
     assert report["failureKind"] == "timeout"
     child_stat = Path("/proc") / child_pid_file.read_text() / "stat"
     deadline = time.monotonic() + 2
-    while child_stat.exists() and child_stat.read_text().split()[2] != "Z":
+    while True:
+        try:
+            # The child can be reaped while /proc is being read. That is a
+            # successful cleanup, not a failure of the timeout contract.
+            state = child_stat.read_text().split()[2]
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        if state == "Z":
+            break
         assert time.monotonic() < deadline
         time.sleep(0.01)
