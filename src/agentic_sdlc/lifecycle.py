@@ -77,12 +77,17 @@ class AutonomousLifecycleDriver:
         event_key: str,
         autonomy: AutonomyGateEvidence,
         plan: StageResult = StageResult.PENDING,
+        context: StageResult = StageResult.PENDING,
         implementation: StageResult = StageResult.PENDING,
         verification: StageResult = StageResult.PENDING,
         review: StageResult = StageResult.PENDING,
         repair: StageResult = StageResult.PENDING,
     ) -> LifecycleAdvance:
-        """Advance exactly one state, or return an explicit waiting decision."""
+        """Advance one state from trusted evidence, or return a waiting decision.
+
+        Context success must be supplied at both approval and dispatch. This
+        driver does not build or validate context packets or launch a worker.
+        """
 
         unit = self._orchestrator.get(unit_id)
         state = unit.state
@@ -113,7 +118,7 @@ class AutonomousLifecycleDriver:
                     reason="planning failed; autonomous progress stopped",
                 )
             return self._waiting(unit_id, "waiting for planning result")
-        if state is WorkUnitState.PLANNED:
+        if state in {WorkUnitState.PLANNED, WorkUnitState.APPROVED}:
             decision = evaluate_autonomy(AutonomyPhase.IMPLEMENTATION, autonomy)
             if not decision.allowed:
                 return self._transition(
@@ -123,20 +128,30 @@ class AutonomousLifecycleDriver:
                     event_key=event_key,
                     reason="; ".join(decision.reasons),
                 )
-            return self._transition(
-                unit_id,
-                WorkUnitState.APPROVED,
-                timestamp=timestamp,
-                event_key=event_key,
-                reason="autonomous implementation policy gates passed",
-            )
-        if state is WorkUnitState.APPROVED:
+            if context is StageResult.PENDING:
+                return self._waiting(unit_id, "waiting for context preparation result")
+            if context is not StageResult.PASSED:
+                return self._transition(
+                    unit_id,
+                    WorkUnitState.BLOCKED,
+                    timestamp=timestamp,
+                    event_key=event_key,
+                    reason="context preparation did not pass; autonomous progress stopped",
+                )
+            if state is WorkUnitState.PLANNED:
+                return self._transition(
+                    unit_id,
+                    WorkUnitState.APPROVED,
+                    timestamp=timestamp,
+                    event_key=event_key,
+                    reason="context preparation and autonomous implementation policy gates passed",
+                )
             return self._transition(
                 unit_id,
                 WorkUnitState.DISPATCHED,
                 timestamp=timestamp,
                 event_key=event_key,
-                reason="implementation dispatch authorized by policy",
+                reason="implementation dispatch authorized by context and current policy",
             )
         if state is WorkUnitState.DISPATCHED:
             return self._transition(
