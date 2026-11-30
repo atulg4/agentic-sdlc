@@ -240,7 +240,22 @@ def test_review_changes_enter_bounded_repair_path() -> None:
         event_key="repair-start",
         autonomy=_autonomy_ready(),
     )
-    assert repairing.to_state is WorkUnitState.REPAIRING
+    assert not repairing.advanced
+    assert repairing.to_state is WorkUnitState.REPAIR_NEEDED
+    assert orchestrator.get(unit_id).repair_count == 0
+
+    run = orchestrator.start_run(
+        unit_id,
+        "repair",
+        _worker_envelope("repair-agent"),
+        event_key="repair-worker-start",
+        timestamp="2026-08-15T06:02:00Z",
+    )
+    assert orchestrator.get(unit_id).state is WorkUnitState.REPAIRING
+    assert orchestrator.get(unit_id).repair_count == 1
+    orchestrator.finish_run(
+        unit_id, run.run_id, result="succeeded", timestamp="2026-08-15T06:03:00Z"
+    )
 
     repaired = driver.advance(
         unit_id,
@@ -375,3 +390,50 @@ def test_dispatch_rechecks_policy_after_approval() -> None:
     assert result.to_state is WorkUnitState.BLOCKED
     assert "security" in result.reason
     assert orchestrator.get(unit_id).runs == []
+
+
+def _worker_envelope(mission_id: str) -> dict[str, str]:
+    return {
+        "missionId": mission_id,
+        "missionVersion": "1.0.0",
+        "agentId": "test-worker",
+        "adapter": "codex",
+        "adapterVersion": "1.0.0",
+        "provider": "openai",
+        "model": "test-model",
+        "promptSha256": "a" * 64,
+        "envelopeSha256": "b" * 64,
+    }
+
+
+def test_dispatched_work_waits_for_recorded_worker_start() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.DISPATCHED)
+
+    for event_key in ("wake", "wake-again"):
+        waiting = driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:01:00Z",
+            event_key=event_key,
+            autonomy=_autonomy_ready(),
+        )
+        assert not waiting.advanced
+        assert waiting.to_state is WorkUnitState.DISPATCHED
+        assert orchestrator.get(unit_id).runs == []
+
+    run = orchestrator.start_run(
+        unit_id,
+        "implementation",
+        _worker_envelope("implementation-worker"),
+        event_key="worker-start",
+        timestamp="2026-08-15T06:02:00Z",
+    )
+    assert orchestrator.get(unit_id).state is WorkUnitState.IMPLEMENTING
+    replay = orchestrator.start_run(
+        unit_id,
+        "implementation",
+        _worker_envelope("implementation-worker"),
+        event_key="worker-start",
+        timestamp="2026-08-15T06:02:00Z",
+    )
+    assert replay.run_id == run.run_id
+    assert len(orchestrator.get(unit_id).runs) == 1
