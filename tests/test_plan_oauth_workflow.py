@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "reusable-plan.yml"
@@ -77,3 +80,18 @@ def test_publisher_is_separated_from_ai_credential() -> None:
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in publish
     assert "claude-code-action" not in publish
     assert "openai/codex-action" not in publish
+
+
+def test_installed_planning_caller_uses_subscription_contract() -> None:
+    caller_path = WORKFLOW.with_name("agent-auto-plan.yml")
+    document = yaml.safe_load(caller_path.read_text(encoding="utf-8"))
+    caller = document["jobs"]["plan"]
+    ref = caller["with"]["platform_ref"]
+    assert re.fullmatch(r"[0-9a-f]{40}", ref)
+    assert caller["uses"] == f"atulg4/agentic-sdlc/.github/workflows/reusable-plan.yml@{ref}"
+    assert document["permissions"] == {}
+    assert caller["permissions"] == {"contents": "read", "issues": "write", "id-token": "write"}
+    assert caller["secrets"] == {
+        "CLAUDE_CODE_OAUTH_TOKEN": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}",
+        "PLATFORM_READ_TOKEN": "${{ secrets.PLATFORM_READ_TOKEN }}",
+    }
