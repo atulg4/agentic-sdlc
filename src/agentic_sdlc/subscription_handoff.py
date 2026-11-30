@@ -37,6 +37,7 @@ def prepare_handoff(
     repository: str,
     issue: int,
     base: str,
+    expected_sha256: str,
     gh: GhRunner,
     ttl_minutes: int = DEFAULT_TTL_MINUTES,
 ) -> Handoff:
@@ -44,7 +45,9 @@ def prepare_handoff(
 
     The caller must derive run identity and base from trusted Actions context, reserve
     proposal_run_dir before invoking the worker, configure the existing lease trust,
-    and keep root outside all worker-writable locations. The returned files remain
+    and keep root outside all worker-writable locations. The expected digest must
+    come from the original trusted capture record, not from re-reading the staged
+    manifest. The returned files remain
     in that trusted storage until uploaded. This function never claims a new lease,
     starts a worker, uploads an artifact, or grants publication authority.
     """
@@ -53,6 +56,8 @@ def prepare_handoff(
         raise ArtifactError("handoff requires a repository in owner/name form")
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ArtifactError("handoff requires the exact base commit")
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ArtifactError("handoff requires the original capture digest")
     run_dir = proposal_run_dir(root, run_id=run_id, issue=issue)
     proposal = run_dir / "proposal"
     for directory in (root, run_dir.parent, run_dir, proposal):
@@ -72,6 +77,8 @@ def prepare_handoff(
     )
     if verified["patchBytes"] < 1:
         raise ArtifactError("saved proposal is empty")
+    if verified["patchSha256"] != expected_sha256:
+        raise ArtifactError("saved proposal does not match the original capture digest")
     renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)
     return Handoff(
         artifact_name=f"subscription-proposal-{issue}-{run_id}-{run_attempt}",
