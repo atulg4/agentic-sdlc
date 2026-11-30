@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,54 @@ def proposal_run_dir(root: Path, *, run_id: int, issue: int) -> Path:
     _positive(run_id)
     _positive(issue)
     return root / f"run-{run_id}" / f"issue-{issue}"
+
+
+def reserve_cloud_capture(
+    root: Path,
+    *,
+    run_id: int,
+    repository: str,
+    issue: int,
+    gh: GhRunner,
+    resume: bool = False,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Path:
+    """Reserve storage for a cloud export under the existing publishing lease.
+
+    This is a trusted coordinator preflight, not authorization to submit a task.
+    A fresh reservation is exclusive; resume only opens an existing reservation
+    and must reconcile the original provider task, never launch a replacement.
+    The caller still checks approval, policy, dependencies and account capacity.
+    """
+    if not isinstance(repository, str) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
+    ):
+        raise ArtifactError("capture requires a repository in owner/name form")
+    directory = proposal_run_dir(root, run_id=run_id, issue=issue)
+    if root.is_symlink() or not root.is_dir():
+        raise ArtifactError("capture requires a trusted existing root")
+    for path in (directory.parent, directory):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ArtifactError("capture path must be a real directory")
+    if resume and not directory.is_dir():
+        raise ArtifactError("no reserved cloud capture to resume")
+    if not resume and directory.exists():
+        raise ArtifactError("cloud capture already reserved; reconcile before resume")
+    renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)
+    if not resume:
+        directory.parent.mkdir(mode=0o700, exist_ok=True)
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError as error:
+            raise ArtifactError("cloud capture already reserved; reconcile before resume") from error
+    # Ensure the reservation is durable before returning it to the coordinator.
+    for path in (directory, directory.parent, root):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return directory
 
 
 def prepare_handoff(
