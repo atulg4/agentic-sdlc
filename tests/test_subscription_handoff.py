@@ -1,5 +1,6 @@
 """The coordinator's upload inputs are bound to the same live publishing run."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ REPO = "owner/project"
 BASE = "a" * 40
 RUN = 123
 ISSUE = 17
+DIGEST = hashlib.sha256(b"saved patch").hexdigest()
 
 
 @pytest.fixture
@@ -33,6 +35,7 @@ def prepare(root, **overrides):
         "repository": REPO,
         "issue": ISSUE,
         "base": BASE,
+        "expected_sha256": DIGEST,
         "gh": object(),
     }
     return prepare_handoff(root, **(options | overrides))
@@ -67,6 +70,8 @@ def test_same_run_handoff_and_retry(tmp_path, saved):
         {"issue": 18},
         {"repository": "other/project"},
         {"base": "b" * 40},
+        {"expected_sha256": "0" * 64},
+        {"expected_sha256": "malformed"},
     ],
 )
 def test_wrong_identity_never_renews(tmp_path, saved, overrides):
@@ -109,3 +114,17 @@ def test_expired_or_unowned_lease_stops_handoff(tmp_path, saved):
         pytest.raises(LeaseError),
     ):
         prepare(tmp_path)
+
+
+def test_replaced_pair_cannot_override_capture_digest(tmp_path, saved):
+    directory, _ = saved
+    proposed = directory / "change.patch"
+    proposed.write_bytes(b"different but internally consistent patch")
+    replacement = create_manifest(proposed, base_sha=BASE, repository=REPO, request_number=ISSUE)
+    write_manifest(replacement, directory / "manifest.json")
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="capture digest"),
+    ):
+        prepare(tmp_path, run_attempt=2)
+    renew.assert_not_called()
