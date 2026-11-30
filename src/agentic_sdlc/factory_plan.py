@@ -135,6 +135,7 @@ def expand_factory_plan(
         issue_number=plan.get("issueNumber"),
         request_digest=plan.get("requestDigest"),
     )
+
     # Compare canonical bytes rather than Python equality (True == 1).
     def canonical(value: dict[str, Any]) -> str:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -146,7 +147,7 @@ def expand_factory_plan(
     if not matches:
         raise WorkGraphError("factory plan identity, schema or digest mismatch")
 
-    prefix = f'factory:{expected["issueNumber"]}:{expected["planDigest"]}'
+    prefix = f"factory:{expected['issueNumber']}:{expected['planDigest']}"
     ids = {key: f"{prefix}:{key}" for key in expected["order"]}
     existing = engine.as_dict()["units"]
     pending = []
