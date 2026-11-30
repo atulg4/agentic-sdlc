@@ -146,22 +146,51 @@ def test_planned_work_fails_closed_when_autonomy_policy_rejects(
 
 
 def test_implementation_must_pass_before_verification_starts() -> None:
-    driver, orchestrator, unit_id = _driver_at(WorkUnitState.IMPLEMENTING)
-
-    waiting = driver.advance(
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.DISPATCHED)
+    run = orchestrator.start_run(
         unit_id,
+        "implementation",
+        _worker_envelope("implementation-worker"),
+        event_key="worker-start",
         timestamp="2026-08-15T06:01:00Z",
-        event_key="impl-wait",
-        autonomy=_autonomy_ready(),
     )
-    assert waiting.advanced is False
+
+    for event_key in ("impl-wait", "premature-success"):
+        waiting = driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:02:00Z",
+            event_key=event_key,
+            autonomy=_autonomy_ready(),
+            implementation=StageResult.PASSED,
+            candidate_head="a" * 40,
+        )
+        assert not waiting.advanced
+
+    orchestrator.finish_run(
+        unit_id,
+        run.run_id,
+        result="succeeded",
+        timestamp="2026-08-15T06:03:00Z",
+        commit_sha="a" * 40,
+    )
+    for head in ("", "b" * 40):
+        waiting = driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:04:00Z",
+            event_key=f"wrong-head-{head}",
+            autonomy=_autonomy_ready(),
+            implementation=StageResult.PASSED,
+            candidate_head=head,
+        )
+        assert not waiting.advanced
 
     passed = driver.advance(
         unit_id,
-        timestamp="2026-08-15T06:02:00Z",
+        timestamp="2026-08-15T06:04:00Z",
         event_key="impl-pass",
         autonomy=_autonomy_ready(),
         implementation=StageResult.PASSED,
+        candidate_head="a" * 40,
     )
     assert passed.to_state is WorkUnitState.VERIFYING
     assert orchestrator.get(unit_id).state is WorkUnitState.VERIFYING
@@ -253,8 +282,22 @@ def test_review_changes_enter_bounded_repair_path() -> None:
     )
     assert orchestrator.get(unit_id).state is WorkUnitState.REPAIRING
     assert orchestrator.get(unit_id).repair_count == 1
+    premature = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:03:00Z",
+        event_key="repair-premature",
+        autonomy=_autonomy_ready(),
+        repair=StageResult.PASSED,
+        candidate_head="c" * 40,
+    )
+    assert not premature.advanced
+
     orchestrator.finish_run(
-        unit_id, run.run_id, result="succeeded", timestamp="2026-08-15T06:03:00Z"
+        unit_id,
+        run.run_id,
+        result="succeeded",
+        timestamp="2026-08-15T06:03:00Z",
+        commit_sha="c" * 40,
     )
 
     repaired = driver.advance(
@@ -263,6 +306,7 @@ def test_review_changes_enter_bounded_repair_path() -> None:
         event_key="repair-pass",
         autonomy=_autonomy_ready(),
         repair=StageResult.PASSED,
+        candidate_head="c" * 40,
     )
     assert repaired.to_state is WorkUnitState.RE_REVIEWING
     assert orchestrator.get(unit_id).state is WorkUnitState.RE_REVIEWING
@@ -437,3 +481,18 @@ def test_dispatched_work_waits_for_recorded_worker_start() -> None:
     )
     assert replay.run_id == run.run_id
     assert len(orchestrator.get(unit_id).runs) == 1
+
+
+@pytest.mark.parametrize("outcome", [StageResult.PASSED, StageResult.FAILED])
+def test_unrecorded_implementation_outcome_does_not_advance(outcome: StageResult) -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.IMPLEMENTING)
+    result = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:02:00Z",
+        event_key="unrecorded-outcome",
+        autonomy=_autonomy_ready(),
+        implementation=outcome,
+        candidate_head="a" * 40,
+    )
+    assert not result.advanced
+    assert orchestrator.get(unit_id).state is WorkUnitState.IMPLEMENTING
