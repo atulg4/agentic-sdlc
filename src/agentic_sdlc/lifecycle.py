@@ -184,7 +184,9 @@ class AutonomousLifecycleDriver:
             return self._waiting(unit_id, "waiting for recorded implementation worker start")
         if state is WorkUnitState.IMPLEMENTING:
             if implementation in {StageResult.PASSED, StageResult.FAILED} and not (
-                self._worker_outcome_matches(unit_id, "implementation", implementation, candidate_head)
+                self._worker_outcome_matches(
+                    unit_id, "implementation", implementation, candidate_head
+                )
             ):
                 return self._waiting(unit_id, "waiting for matching recorded implementation result")
             if implementation is StageResult.PASSED:
