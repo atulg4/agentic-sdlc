@@ -89,6 +89,12 @@ def import_cloud_proposal(
     fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The local subscription adapter uses these paths in the same run
+        # directory. Do not import over an incomplete or ambiguous local turn.
+        for name in ("request.json", "turn", "objects.git"):
+            marker = run_dir / name
+            if marker.exists() or marker.is_symlink():
+                raise ArtifactError("run directory contains local subscription delivery state")
         if proposal.is_symlink():
             raise ArtifactError("cloud proposal must not be a symbolic link")
         if proposal.exists():
