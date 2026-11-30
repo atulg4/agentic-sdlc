@@ -108,6 +108,7 @@ def test_planned_work_is_system_approved_only_when_autonomy_policy_passes() -> N
         timestamp="2026-08-15T06:01:00Z",
         event_key="advance-policy",
         autonomy=_autonomy_ready(),
+        context=StageResult.PASSED,
     )
 
     assert result.to_state is WorkUnitState.APPROVED
@@ -310,3 +311,69 @@ def test_replayed_transition_event_is_idempotent() -> None:
     assert first.to_state is WorkUnitState.SPECIFIED
     assert second.advanced is False
     assert orchestrator.get(unit_id).state is WorkUnitState.SPECIFIED
+
+
+@pytest.mark.parametrize("state", [WorkUnitState.PLANNED, WorkUnitState.APPROVED])
+def test_context_is_required_before_implementation_dispatch(state: WorkUnitState) -> None:
+    driver, orchestrator, unit_id = _driver_at(state)
+
+    waiting = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:01:00Z",
+        event_key="context-pending",
+        autonomy=_autonomy_ready(),
+    )
+
+    assert not waiting.advanced
+    assert "context" in waiting.reason
+    assert orchestrator.get(unit_id).state is state
+
+    passed = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:02:00Z",
+        event_key="context-passed",
+        autonomy=_autonomy_ready(),
+        context=StageResult.PASSED,
+    )
+
+    expected = (
+        WorkUnitState.APPROVED if state is WorkUnitState.PLANNED else WorkUnitState.DISPATCHED
+    )
+    assert passed.to_state is expected
+    assert orchestrator.get(unit_id).runs == []
+
+
+@pytest.mark.parametrize("state", [WorkUnitState.PLANNED, WorkUnitState.APPROVED])
+@pytest.mark.parametrize("context", [StageResult.FAILED, StageResult.CHANGES_REQUESTED])
+def test_context_failure_blocks_before_dispatch(
+    state: WorkUnitState, context: StageResult
+) -> None:
+    driver, orchestrator, unit_id = _driver_at(state)
+
+    result = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:01:00Z",
+        event_key="context-failed",
+        autonomy=_autonomy_ready(),
+        context=context,
+    )
+
+    assert result.to_state is WorkUnitState.BLOCKED
+    assert "context" in result.reason
+    assert orchestrator.get(unit_id).runs == []
+
+
+def test_dispatch_rechecks_policy_after_approval() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.APPROVED)
+
+    result = driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:01:00Z",
+        event_key="policy-revoked",
+        autonomy=replace(_autonomy_ready(), security_clear=False),
+        context=StageResult.PASSED,
+    )
+
+    assert result.to_state is WorkUnitState.BLOCKED
+    assert "security" in result.reason
+    assert orchestrator.get(unit_id).runs == []
