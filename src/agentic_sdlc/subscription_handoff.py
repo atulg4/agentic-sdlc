@@ -414,8 +414,9 @@ def import_cloud_handoff(
     session, and supplies the existing cloud_proposal.import_cloud_proposal
     adapter. Before import, the original bytes are durably captured under the
     same lease. On restart, patch=None reuses a saved proposal or the saved
-    export; a missing capture still requires reconciliation of the original task. No submission, authentication, upload or publish
-    is performed here; the returned Handoff is the verified upload contract.
+    export; a missing capture still requires reconciliation of the original task.
+    No submission, authentication, upload or publish is performed here; the
+    returned Handoff is the verified upload contract.
     """
     _positive(run_attempt)
     original = recover_cloud_task(

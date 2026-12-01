@@ -706,12 +706,12 @@ def test_actions_recovers_digest_instead_of_trusting_replaced_manifest(tmp_path,
 
 
 def test_interrupted_import_recovers_saved_bytes_without_provider_export(tmp_path):
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+
     with patch("agentic_sdlc.subscription_handoff.renew"):
         directory = reserve(tmp_path)
         bind(tmp_path)
-        def interrupted(*args, **kwargs):
-            raise OSError("interrupted")
-
         with pytest.raises(OSError, match="interrupted"):
             import_handoff(tmp_path, interrupted)
         capture = directory / "cloud-export.patch"
