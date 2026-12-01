@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 from .autonomy import AutonomyGateEvidence, AutonomyPhase, evaluate_autonomy
-from .orchestration import Orchestrator, WorkUnitState
+from .orchestration import AgentRunRecord, Orchestrator, WorkUnitState
 
 __all__ = [
     "AutonomousLifecycleDriver",
@@ -91,6 +92,25 @@ class AutonomousLifecycleDriver:
             and run.commit_sha == candidate_head
         )
 
+    @staticmethod
+    def _completed_before(prerequisite: AgentRunRecord, dependent: AgentRunRecord) -> bool:
+        """Require valid, ordered timestamps, not merely run insertion order."""
+        try:
+            times = [
+                datetime.fromisoformat(value)
+                for value in (
+                    prerequisite.started_at,
+                    prerequisite.finished_at,
+                    dependent.started_at,
+                    dependent.finished_at,
+                )
+            ]
+            if any(value.utcoffset() is None for value in times):
+                return False
+            return times[0] <= times[1] <= times[2] <= times[3]
+        except (TypeError, ValueError, OverflowError):
+            return False
+
     def _candidate_stage_matches(
         self,
         unit_id: str,
@@ -102,8 +122,10 @@ class AutonomousLifecycleDriver:
         unit = self._orchestrator.get(unit_id)
         if re.fullmatch(r"[0-9a-f]{40}", candidate_head) is None:
             return False
-        worker_kind = "repair" if unit.repair_count else "implementation"
-        worker = next((run for run in reversed(unit.runs) if run.kind == worker_kind), None)
+        worker = next(
+            (run for run in reversed(unit.runs) if run.kind in {"implementation", "repair"}),
+            None,
+        )
         if (
             worker is None
             or worker.repair_cycle != unit.repair_count
@@ -121,6 +143,7 @@ class AutonomousLifecycleDriver:
             or stage.result != expected
             or stage.commit_sha != candidate_head
             or unit.runs.index(stage) <= unit.runs.index(worker)
+            or not self._completed_before(worker, stage)
         ):
             return False
         if kind == "review":
@@ -132,6 +155,7 @@ class AutonomousLifecycleDriver:
             return (
                 stage.agent_id != worker.agent_id
                 and unit.runs.index(stage) > unit.runs.index(verifier)
+                and self._completed_before(verifier, stage)
             )
         return True
 
@@ -255,9 +279,7 @@ class AutonomousLifecycleDriver:
             return self._waiting(unit_id, "waiting for implementation result")
         if state in {WorkUnitState.VERIFYING, WorkUnitState.RE_REVIEWING}:
             if verification in {StageResult.PASSED, StageResult.FAILED} and not (
-                self._candidate_stage_matches(
-                    unit_id, "verification", verification, candidate_head
-                )
+                self._candidate_stage_matches(unit_id, "verification", verification, candidate_head)
             ):
                 return self._waiting(unit_id, "waiting for matching recorded verification")
             if state is WorkUnitState.VERIFYING and verification is StageResult.PASSED:
