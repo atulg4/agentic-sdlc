@@ -19,6 +19,7 @@ from agentic_sdlc.subscription_handoff import (
     recover_cloud_export_digest,
     recover_cloud_task,
     reserve_cloud_capture,
+    resume_cloud_actions_handoff,
     write_cloud_actions_outputs,
 )
 
@@ -758,3 +759,104 @@ def test_interrupted_import_refuses_corrupt_saved_bytes(tmp_path, corruption):
         ):
             import_handoff(tmp_path, importer, patch=None)
         importer.assert_not_called()
+
+
+def test_actions_resume_recovers_original_capture_and_emits_current_attempt(tmp_path):
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+        with pytest.raises(OSError, match="interrupted"):
+            import_handoff(tmp_path, interrupted)
+
+    calls = []
+
+    def importer(run_dir, **kwargs):
+        calls.append((run_dir, kwargs["task_id"], kwargs["patch"], kwargs["expected_sha256"]))
+        proposal = run_dir / "proposal"
+        if not proposal.exists():
+            proposal.mkdir()
+            proposed = proposal / "change.patch"
+            proposed.write_bytes(kwargs["patch"])
+            manifest = create_manifest(
+                proposed, base_sha=BASE, repository=REPO, request_number=ISSUE
+            )
+            write_manifest(manifest, proposal / "manifest.json")
+            write_manifest(
+                {
+                    "schemaVersion": 1,
+                    "provider": "codex",
+                    "taskId": "task-original",
+                    "repository": REPO,
+                    "requestNumber": ISSUE,
+                    "baseSha": BASE,
+                    "patchSha256": DIGEST,
+                },
+                proposal / "cloud-source.json",
+            )
+        return {}
+
+    context = actions_context(tmp_path)
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        result = resume_cloud_actions_handoff(
+            tmp_path,
+            issue=ISSUE,
+            base=BASE,
+            max_patch_bytes=1024,
+            gh=object(),
+            environ=context,
+            importer=importer,
+        )
+        context = actions_context(tmp_path, GITHUB_RUN_ATTEMPT="3")
+        again = resume_cloud_actions_handoff(
+            tmp_path,
+            issue=ISSUE,
+            base=BASE,
+            max_patch_bytes=1024,
+            gh=object(),
+            environ=context,
+            importer=importer,
+        )
+    assert calls == [
+        (directory, "task-original", b"saved patch", DIGEST),
+        (directory, "task-original", None, DIGEST),
+    ]
+    assert all(call.kwargs["session"] == "run-123" for call in renew.call_args_list)
+    assert result.files == again.files
+    assert result.artifact_name == "subscription-proposal-17-123-2"
+    assert again.artifact_name == "subscription-proposal-17-123-3"
+    assert (tmp_path / "github-output.txt").read_text().splitlines()[-4:] == [
+        "artifact_name=subscription-proposal-17-123-3",
+        f"proposal_sha256={DIGEST}",
+        f"patch_path={again.files[0]}",
+        f"manifest_path={again.files[1]}",
+    ]
+
+
+@pytest.mark.parametrize("failure", ["context", "missing-export", "denied-lease"])
+def test_actions_resume_fails_without_import_or_output(tmp_path, cloud_saved, failure):
+    directory, _ = cloud_saved
+    context = actions_context(tmp_path)
+    if failure == "context":
+        context["GITHUB_OUTPUT"] = str(directory / "change.patch")
+    elif failure == "missing-export":
+        (directory.parent / "cloud-export.json").unlink()
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as importer,
+        pytest.raises(LeaseError if failure == "denied-lease" else ArtifactError),
+    ):
+        resume_cloud_actions_handoff(
+            tmp_path,
+            issue=ISSUE,
+            base=BASE,
+            max_patch_bytes=1024,
+            gh=object(),
+            environ=context,
+            importer=importer,
+        )
+    importer.assert_not_called()
+    assert (tmp_path / "github-output.txt").read_text() == ""
+    assert (directory / "change.patch").read_bytes() == b"saved patch"
