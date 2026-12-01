@@ -19,6 +19,7 @@ from agentic_sdlc.subscription_handoff import (
     recover_cloud_export_digest,
     recover_cloud_task,
     reserve_cloud_capture,
+    write_cloud_actions_outputs,
 )
 
 REPO = "owner/project"
@@ -585,3 +586,120 @@ def test_import_handoff_lease_refusal_never_invokes_importer(tmp_path):
     ):
         import_handoff(tmp_path, importer)
     importer.assert_not_called()
+
+
+def actions_context(root, **overrides):
+    output = root / "github-output.txt"
+    output.touch()
+    return {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_RUN_ID": str(RUN),
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_OUTPUT": str(output),
+    } | overrides
+
+
+def actions_handoff(root, context):
+    return write_cloud_actions_outputs(
+        root,
+        issue=ISSUE,
+        base=BASE,
+        max_patch_bytes=1024,
+        gh=object(),
+        environ=context,
+    )
+
+
+def test_actions_outputs_match_receiver_and_exclude_private_records(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    context = actions_context(tmp_path)
+    output = tmp_path / "github-output.txt"
+    output.write_text("prior=value\n")
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        handoff = actions_handoff(tmp_path, context)
+    renew.assert_called_once()
+    assert renew.call_args.kwargs["session"] == "run-123"
+    assert handoff.files == (directory / "change.patch", directory / "manifest.json")
+    assert output.read_text().splitlines() == [
+        "prior=value",
+        "artifact_name=subscription-proposal-17-123-2",
+        f"proposal_sha256={DIGEST}",
+        f"patch_path={directory / 'change.patch'}",
+        f"manifest_path={directory / 'manifest.json'}",
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"GITHUB_ACTIONS": "false"},
+        {"GITHUB_RUN_ID": "124"},
+        {"GITHUB_RUN_ID": "0123"},
+        {"GITHUB_RUN_ATTEMPT": "0"},
+        {"GITHUB_RUN_ATTEMPT": "1\ninjected=value"},
+        {"GITHUB_REPOSITORY": "owner/other"},
+        {"GITHUB_OUTPUT": "relative"},
+    ],
+)
+def test_actions_context_mismatch_does_not_emit_outputs(tmp_path, cloud_saved, overrides):
+    context = actions_context(tmp_path, **overrides)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError),
+    ):
+        actions_handoff(tmp_path, context)
+    renew.assert_not_called()
+    assert (tmp_path / "github-output.txt").read_text() == ""
+
+
+def test_actions_output_cannot_overwrite_saved_proposal(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    proposed = directory / "change.patch"
+    before = proposed.read_bytes()
+    context = actions_context(tmp_path, GITHUB_OUTPUT=str(proposed))
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="separate runner output"),
+    ):
+        actions_handoff(tmp_path, context)
+    renew.assert_not_called()
+    assert proposed.read_bytes() == before
+
+
+def test_actions_refuses_glob_capture_path(tmp_path):
+    root = tmp_path / "glob[1]"
+    root.mkdir()
+    context = actions_context(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="literal absolute"),
+    ):
+        actions_handoff(root, context)
+    renew.assert_not_called()
+
+
+def test_actions_lease_refusal_emits_no_outputs(tmp_path, cloud_saved):
+    context = actions_context(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        pytest.raises(LeaseError),
+    ):
+        actions_handoff(tmp_path, context)
+    assert (tmp_path / "github-output.txt").read_text() == ""
+
+
+def test_actions_recovers_digest_instead_of_trusting_replaced_manifest(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    proposed = directory / "change.patch"
+    proposed.write_bytes(b"replacement")
+    replacement = create_manifest(proposed, base_sha=BASE, repository=REPO, request_number=ISSUE)
+    write_manifest(replacement, directory / "manifest.json")
+    context = actions_context(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="original capture digest"),
+    ):
+        actions_handoff(tmp_path, context)
+    renew.assert_not_called()
+    assert (tmp_path / "github-output.txt").read_text() == ""
