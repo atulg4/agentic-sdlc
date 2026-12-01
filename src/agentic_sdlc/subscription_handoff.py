@@ -642,18 +642,25 @@ def _actions_handoff_context(
     run_id, run_attempt = int(raw_run), int(raw_attempt)
     repository = environ.get("GITHUB_REPOSITORY", "")
     output = Path(environ.get("GITHUB_OUTPUT", ""))
-    run_dir = proposal_run_dir(root, run_id=run_id, issue=issue)
+    _positive(issue)
     # The upload action interprets paths as glob patterns. Permit only literal
     # paths, with no control characters or output-file line delimiters.
     if not root.is_absolute() or any(
         c in "*?[]!{}\\" or ord(c) < 32 or ord(c) == 127 for c in str(root)
     ):
         raise ArtifactError("upload requires a literal absolute capture path")
+    if not output.is_absolute() or output.is_symlink() or not output.is_file():
+        raise ArtifactError("handoff requires a separate runner output file")
+    resolved_root = root.resolve()
+    resolved_output = output.resolve()
+    # Keep output writes out of every run's private capture, not just this
+    # issue's directory. Reject hardlinks that could alias a private file.
     if (
-        not output.is_absolute()
-        or output.is_symlink()
-        or not output.is_file()
-        or output.resolve().is_relative_to(run_dir.resolve())
+        output.stat().st_nlink != 1
+        or (
+            resolved_output.is_relative_to(resolved_root)
+            and resolved_output.relative_to(resolved_root).parts[0].startswith("run-")
+        )
     ):
         raise ArtifactError("handoff requires a separate runner output file")
     return run_id, run_attempt, repository, output
