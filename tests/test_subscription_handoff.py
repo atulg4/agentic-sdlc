@@ -703,3 +703,58 @@ def test_actions_recovers_digest_instead_of_trusting_replaced_manifest(tmp_path,
         actions_handoff(tmp_path, context)
     renew.assert_not_called()
     assert (tmp_path / "github-output.txt").read_text() == ""
+
+
+def test_interrupted_import_recovers_saved_bytes_without_provider_export(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+        def interrupted(*args, **kwargs):
+            raise OSError("interrupted")
+
+        with pytest.raises(OSError, match="interrupted"):
+            import_handoff(tmp_path, interrupted)
+        capture = directory / "cloud-export.patch"
+        assert capture.read_bytes() == b"saved patch"
+        assert capture.stat().st_mode & 0o077 == 0
+        before = capture.stat().st_ino
+        with (
+            patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as prepare,
+            patch("agentic_sdlc.subscription_handoff._save_captured_patch") as save,
+        ):
+            calls = []
+
+            def importer(run_dir, **kwargs):
+                calls.append((run_dir, kwargs["patch"], kwargs["expected_sha256"]))
+
+            result = import_handoff(tmp_path, importer, patch=None, run_attempt=2)
+            assert result == prepare.return_value
+            save.assert_not_called()
+        assert calls == [(directory, b"saved patch", DIGEST)]
+        assert capture.stat().st_ino == before
+
+
+@pytest.mark.parametrize("corruption", ["replace", "symlink", "oversize"])
+def test_interrupted_import_refuses_corrupt_saved_bytes(tmp_path, corruption):
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+        with pytest.raises(OSError):
+            import_handoff(tmp_path, interrupted)
+        capture = directory / "cloud-export.patch"
+        if corruption == "symlink":
+            capture.unlink()
+            target = tmp_path / "target"
+            target.write_bytes(b"saved patch")
+            capture.symlink_to(target)
+        else:
+            capture.write_bytes(b"x" * (1025 if corruption == "oversize" else 1))
+        with (
+            patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as importer,
+            pytest.raises(ArtifactError, match="saved cloud patch"),
+        ):
+            import_handoff(tmp_path, importer, patch=None)
+        importer.assert_not_called()

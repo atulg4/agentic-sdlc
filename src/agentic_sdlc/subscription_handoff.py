@@ -342,6 +342,39 @@ def bind_cloud_export_digest(
     return record
 
 
+def _read_captured_patch(path: Path, *, digest: str, limit: int) -> bytes | None:
+    """Read only the original bounded export from trusted coordinator storage."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ArtifactError("saved cloud patch is not a regular file")
+    if not path.exists():
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        data = stream.read(limit + 1)
+    if not 0 < len(data) <= limit or hashlib.sha256(data).hexdigest() != digest:
+        raise ArtifactError("saved cloud patch does not match the original export")
+    return data
+
+
+def _save_captured_patch(path: Path, data: bytes, *, digest: str, limit: int) -> None:
+    """Expose the original bytes atomically, without replacing a prior capture."""
+    if _read_captured_patch(path, digest=digest, limit=limit) is None:
+        with tempfile.NamedTemporaryFile(dir=path.parent) as stage:
+            stage.write(data)
+            stage.flush()
+            os.fsync(stage.fileno())
+            try:
+                os.link(stage.name, path)
+            except FileExistsError:
+                if _read_captured_patch(path, digest=digest, limit=limit) is None:
+                    raise ArtifactError("saved cloud patch disappeared") from None
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class CloudProposalImporter(Protocol):
     """Existing cloud proposal importer contract (separate PR #216)."""
 
@@ -379,9 +412,9 @@ def import_cloud_handoff(
 
     The trusted caller obtains the task ID, bytes and digest from its provider
     session, and supplies the existing cloud_proposal.import_cloud_proposal
-    adapter. On restart, patch=None reuses only a complete saved proposal.
-    If import was interrupted before saving, the caller may re-export the same
-    original task and digest. No submission, authentication, upload or publish
+    adapter. Before import, the original bytes are durably captured under the
+    same lease. On restart, patch=None reuses a saved proposal or the saved
+    export; a missing capture still requires reconciliation of the original task. No submission, authentication, upload or publish
     is performed here; the returned Handoff is the verified upload contract.
     """
     _positive(run_attempt)
@@ -397,6 +430,8 @@ def import_cloud_handoff(
         or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
     ):
         raise ArtifactError("import requires the original digest and policy byte limit")
+    directory = proposal_run_dir(root, run_id=run_id, issue=issue)
+    capture = directory / "cloud-export.patch"
     if patch is not None:
         if (
             not isinstance(patch, bytes)
@@ -430,8 +465,14 @@ def import_cloud_handoff(
             resume=True,
             ttl_minutes=ttl_minutes,
         )
+    if patch is not None:
+        _save_captured_patch(capture, patch, digest=expected_sha256, limit=max_patch_bytes)
+    elif not (directory / "proposal").exists():
+        patch = _read_captured_patch(capture, digest=expected_sha256, limit=max_patch_bytes)
+        if patch is None:
+            raise ArtifactError("no saved cloud patch; reconcile the original export")
     importer(
-        proposal_run_dir(root, run_id=run_id, issue=issue),
+        directory,
         task_id=original,
         repository=repository,
         issue=issue,
