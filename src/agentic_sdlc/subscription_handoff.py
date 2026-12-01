@@ -110,10 +110,7 @@ def bind_cloud_task(
     ):
         raise ArtifactError("cloud task binding requires exact request and task identity")
     directory = proposal_run_dir(root, run_id=run_id, issue=issue)
-    if any(
-        path.is_symlink() or not path.is_dir()
-        for path in (root, directory.parent, directory)
-    ):
+    if any(path.is_symlink() or not path.is_dir() for path in (root, directory.parent, directory)):
         raise ArtifactError("no reserved cloud capture to bind")
     record = directory / "cloud-task.json"
     identity = {
