@@ -12,6 +12,7 @@ from agentic_sdlc.leases import Lease, LeaseError
 from agentic_sdlc.subscription_handoff import (
     bind_cloud_export_digest,
     bind_cloud_task,
+    import_cloud_handoff,
     prepare_cloud_handoff,
     prepare_handoff,
     proposal_run_dir,
@@ -465,3 +466,122 @@ def test_corrupt_export_record_blocks_recovery(tmp_path, cloud_saved):
     ):
         cloud_prepare(tmp_path)
     renew.assert_not_called()
+
+
+def import_handoff(root, importer, **overrides):
+    options = {
+        "run_id": RUN,
+        "run_attempt": 1,
+        "repository": REPO,
+        "issue": ISSUE,
+        "base": BASE,
+        "task_id": "task-original",
+        "patch": b"saved patch",
+        "expected_sha256": DIGEST,
+        "max_patch_bytes": 1024,
+        "gh": object(),
+        "importer": importer,
+    }
+    return import_cloud_handoff(root, **(options | overrides))
+
+
+def test_import_handoff_preserves_digest_before_import_and_reuses_saved_proposal(tmp_path):
+    calls = []
+
+    def importer(run_dir, **kwargs):
+        assert recover_export(tmp_path) == DIGEST
+        assert kwargs["task_id"] == "task-original"
+        assert kwargs["expected_sha256"] == DIGEST
+        calls.append(kwargs["patch"])
+        proposal = run_dir / "proposal"
+        if kwargs["patch"] is not None:
+            proposal.mkdir()
+            proposed = proposal / "change.patch"
+            proposed.write_bytes(kwargs["patch"])
+            manifest = create_manifest(
+                proposed, base_sha=BASE, repository=REPO, request_number=ISSUE
+            )
+            write_manifest(manifest, proposal / "manifest.json")
+            write_manifest(
+                {
+                    "schemaVersion": 1,
+                    "provider": "codex",
+                    "taskId": "task-original",
+                    "repository": REPO,
+                    "requestNumber": ISSUE,
+                    "baseSha": BASE,
+                    "patchSha256": DIGEST,
+                },
+                proposal / "cloud-source.json",
+            )
+        return {}
+
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        reserve(tmp_path)
+        bind(tmp_path)
+        first = import_handoff(tmp_path, importer)
+        second = import_handoff(tmp_path, importer, patch=None, run_attempt=2)
+    assert calls == [b"saved patch", None]
+    assert first.files == second.files
+    assert first.patch_sha256 == second.patch_sha256 == DIGEST
+    assert second.artifact_name == "subscription-proposal-17-123-2"
+    assert all(call.kwargs["session"] == "run-123" for call in renew.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"task_id": "other-task"},
+        {"patch": b"wrong bytes"},
+        {"max_patch_bytes": 2},
+        {"run_attempt": 0},
+        {"patch": None},
+    ],
+)
+def test_import_handoff_rejects_invalid_or_missing_capture_before_import(tmp_path, overrides):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+        with (
+            patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as prepare,
+            pytest.raises(ArtifactError),
+        ):
+            import_handoff(tmp_path, prepare, **overrides)
+        prepare.assert_not_called()
+    assert renew.call_count == 2
+    assert not (directory / "cloud-export.json").exists()
+
+
+def test_import_interruption_preserves_original_digest(tmp_path):
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted import")
+
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+        with pytest.raises(OSError, match="interrupted"):
+            import_handoff(tmp_path, interrupted)
+        assert recover_export(tmp_path) == DIGEST
+        replacement = b"replacement"
+        with pytest.raises(ArtifactError, match="another cloud export"):
+            import_handoff(
+                tmp_path,
+                interrupted,
+                patch=replacement,
+                expected_sha256=hashlib.sha256(replacement).hexdigest(),
+            )
+    assert renew.call_count == 3
+    assert not (directory / "proposal").exists()
+
+
+def test_import_handoff_lease_refusal_never_invokes_importer(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        reserve(tmp_path)
+        bind(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as importer,
+        pytest.raises(LeaseError),
+    ):
+        import_handoff(tmp_path, importer)
+    importer.assert_not_called()

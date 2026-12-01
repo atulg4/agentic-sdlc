@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from .artifact import ArtifactError, verify_manifest
 from .leases import DEFAULT_TTL_MINUTES, GhRunner, renew
@@ -337,6 +339,118 @@ def bind_cloud_export_digest(
     finally:
         os.close(fd)
     return record
+
+
+class CloudProposalImporter(Protocol):
+    """Existing cloud proposal importer contract (separate PR #216)."""
+
+    def __call__(
+        self,
+        run_dir: Path,
+        *,
+        task_id: str,
+        repository: str,
+        issue: int,
+        base: str,
+        patch: bytes | None,
+        expected_sha256: str,
+        max_patch_bytes: int,
+    ) -> dict: ...
+
+
+def import_cloud_handoff(
+    root: Path,
+    *,
+    run_id: int,
+    run_attempt: int,
+    repository: str,
+    issue: int,
+    base: str,
+    task_id: str,
+    patch: bytes | None,
+    expected_sha256: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    importer: CloudProposalImporter,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Coordinate an original authenticated export through the existing importer.
+
+    The trusted caller obtains the task ID, bytes and digest from its provider
+    session, and supplies the existing cloud_proposal.import_cloud_proposal
+    adapter. On restart, patch=None reuses only a complete saved proposal.
+    If import was interrupted before saving, the caller may re-export the same
+    original task and digest. No submission, authentication, upload or publish
+    is performed here; the returned Handoff is the verified upload contract.
+    """
+    _positive(run_attempt)
+    original = recover_cloud_task(
+        root, run_id=run_id, repository=repository, issue=issue, base=base
+    )
+    if task_id != original:
+        raise ArtifactError("import must belong to the original cloud task")
+    if (
+        type(max_patch_bytes) is not int
+        or max_patch_bytes < 1
+        or not isinstance(expected_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)
+    ):
+        raise ArtifactError("import requires the original digest and policy byte limit")
+    if patch is not None:
+        if (
+            not isinstance(patch, bytes)
+            or not 0 < len(patch) <= max_patch_bytes
+            or hashlib.sha256(patch).hexdigest() != expected_sha256
+        ):
+            raise ArtifactError("cloud export is empty, oversized or has an unexpected digest")
+        bind_cloud_export_digest(
+            root,
+            run_id=run_id,
+            repository=repository,
+            issue=issue,
+            base=base,
+            task_id=original,
+            expected_sha256=expected_sha256,
+            gh=gh,
+            ttl_minutes=ttl_minutes,
+        )
+    else:
+        digest = recover_cloud_export_digest(
+            root, run_id=run_id, repository=repository, issue=issue, base=base
+        )
+        if digest != expected_sha256:
+            raise ArtifactError("import digest differs from the original cloud export")
+        reserve_cloud_capture(
+            root,
+            run_id=run_id,
+            repository=repository,
+            issue=issue,
+            gh=gh,
+            resume=True,
+            ttl_minutes=ttl_minutes,
+        )
+    importer(
+        proposal_run_dir(root, run_id=run_id, issue=issue),
+        task_id=original,
+        repository=repository,
+        issue=issue,
+        base=base,
+        patch=patch,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+    )
+    return prepare_cloud_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        ttl_minutes=ttl_minutes,
+    )
 
 
 def prepare_cloud_handoff(
