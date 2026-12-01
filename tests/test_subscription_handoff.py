@@ -394,9 +394,7 @@ def bind_export(root, **overrides):
 
 
 def recover_export(root):
-    return recover_cloud_export_digest(
-        root, run_id=RUN, repository=REPO, issue=ISSUE, base=BASE
-    )
+    return recover_cloud_export_digest(root, run_id=RUN, repository=REPO, issue=ISSUE, base=BASE)
 
 
 def test_capture_digest_is_durable_and_immutable(tmp_path):
