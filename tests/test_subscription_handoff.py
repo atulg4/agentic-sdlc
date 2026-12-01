@@ -944,3 +944,29 @@ def test_actions_capture_refuses_untrusted_input(tmp_path, failure):
     importer.assert_not_called()
     assert not (directory / "cloud-export.patch").exists()
     assert (tmp_path / "github-output.txt").read_text() == ""
+
+@pytest.mark.parametrize("alias", ["other-run", "other-issue", "hardlink"])
+def test_actions_output_cannot_corrupt_another_capture(tmp_path, cloud_saved, alias):
+    directory, _ = cloud_saved
+    if alias == "hardlink":
+        protected = directory / "change.patch"
+        output = tmp_path / "alias-output"
+        output.hardlink_to(protected)
+    else:
+        protected = proposal_run_dir(
+            tmp_path,
+            run_id=RUN + (alias == "other-run"),
+            issue=ISSUE + (alias == "other-issue"),
+        ) / "cloud-task.json"
+        protected.parent.mkdir(parents=True)
+        protected.write_bytes(b"private original record")
+        output = protected
+    before = protected.read_bytes()
+    context = actions_context(tmp_path, GITHUB_OUTPUT=str(output))
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="separate runner output"),
+    ):
+        actions_handoff(tmp_path, context)
+    renew.assert_not_called()
+    assert protected.read_bytes() == before
