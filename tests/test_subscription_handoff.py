@@ -12,6 +12,7 @@ from agentic_sdlc.leases import Lease, LeaseError
 from agentic_sdlc.subscription_handoff import (
     bind_cloud_export_digest,
     bind_cloud_task,
+    capture_cloud_actions_handoff,
     import_cloud_handoff,
     prepare_cloud_handoff,
     prepare_handoff,
@@ -768,8 +769,21 @@ def test_actions_resume_recovers_original_capture_and_emits_current_attempt(tmp_
     with patch("agentic_sdlc.subscription_handoff.renew"):
         directory = reserve(tmp_path)
         bind(tmp_path)
+        context = actions_context(tmp_path)
         with pytest.raises(OSError, match="interrupted"):
-            import_handoff(tmp_path, interrupted)
+            capture_cloud_actions_handoff(
+                tmp_path,
+                issue=ISSUE,
+                base=BASE,
+                task_id="task-original",
+                patch=b"saved patch",
+                expected_sha256=DIGEST,
+                max_patch_bytes=1024,
+                gh=object(),
+                environ=context,
+                importer=interrupted,
+            )
+        assert (tmp_path / "github-output.txt").read_text() == ""
 
     calls = []
 
@@ -860,3 +874,73 @@ def test_actions_resume_fails_without_import_or_output(tmp_path, cloud_saved, fa
     importer.assert_not_called()
     assert (tmp_path / "github-output.txt").read_text() == ""
     assert (directory / "change.patch").read_bytes() == b"saved patch"
+
+
+def test_actions_capture_emits_verified_inputs(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    context = actions_context(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        patch("agentic_sdlc.subscription_handoff.CloudProposalImporter") as importer,
+    ):
+        result = capture_cloud_actions_handoff(
+            tmp_path,
+            issue=ISSUE,
+            base=BASE,
+            task_id="task-original",
+            patch=b"saved patch",
+            expected_sha256=DIGEST,
+            max_patch_bytes=1024,
+            gh=object(),
+            environ=context,
+            importer=importer,
+        )
+    importer.assert_called_once_with(
+        directory.parent,
+        task_id="task-original",
+        repository=REPO,
+        issue=ISSUE,
+        base=BASE,
+        patch=b"saved patch",
+        expected_sha256=DIGEST,
+        max_patch_bytes=1024,
+    )
+    assert all(call.kwargs["session"] == "run-123" for call in renew.call_args_list)
+    assert result.artifact_name == "subscription-proposal-17-123-2"
+    assert result.files == (directory / "change.patch", directory / "manifest.json")
+    assert (tmp_path / "github-output.txt").read_text().splitlines()[-4:] == [
+        "artifact_name=subscription-proposal-17-123-2",
+        f"proposal_sha256={DIGEST}",
+        f"patch_path={result.files[0]}",
+        f"manifest_path={result.files[1]}",
+    ]
+
+
+@pytest.mark.parametrize("failure", ["context", "task", "bytes", "lease"])
+def test_actions_capture_refuses_untrusted_input(tmp_path, failure):
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        directory = reserve(tmp_path)
+        bind(tmp_path)
+    context = actions_context(tmp_path)
+    if failure == "context":
+        context["GITHUB_OUTPUT"] = "relative"
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        patch("agentic_sdlc.subscription_handoff.CloudProposalImporter") as importer,
+        pytest.raises(LeaseError if failure == "lease" else ArtifactError),
+    ):
+        capture_cloud_actions_handoff(
+            tmp_path,
+            issue=ISSUE,
+            base=BASE,
+            task_id="task-other" if failure == "task" else "task-original",
+            patch=b"replacement" if failure == "bytes" else b"saved patch",
+            expected_sha256=DIGEST,
+            max_patch_bytes=1024,
+            gh=object(),
+            environ=context,
+            importer=importer,
+        )
+    importer.assert_not_called()
+    assert not (directory / "cloud-export.patch").exists()
+    assert (tmp_path / "github-output.txt").read_text() == ""
