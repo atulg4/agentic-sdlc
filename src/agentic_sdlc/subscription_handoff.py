@@ -164,6 +164,109 @@ def bind_cloud_task(
     return record
 
 
+def recover_cloud_task(
+    root: Path,
+    *,
+    run_id: int,
+    repository: str,
+    issue: int,
+    base: str,
+) -> str:
+    """Find the original task to reconcile; missing provenance is not permission to submit."""
+    directory = proposal_run_dir(root, run_id=run_id, issue=issue)
+    if any(path.is_symlink() or not path.is_dir() for path in (root, directory.parent, directory)):
+        raise ArtifactError("no reserved cloud capture to recover")
+    record = directory / "cloud-task.json"
+    if record.is_symlink() or not record.is_file():
+        raise ArtifactError("no saved cloud task; reconcile the original submission")
+    try:
+        saved = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArtifactError("saved cloud task record is unreadable") from error
+    task_id = saved.get("taskId") if isinstance(saved, dict) else None
+    if (
+        not isinstance(task_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", task_id)
+        or not isinstance(repository, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        or not isinstance(base, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", base)
+        or type(saved.get("schemaVersion")) is not int
+        or type(saved.get("runId")) is not int
+        or type(saved.get("requestNumber")) is not int
+        or saved
+        != {
+            "schemaVersion": 1,
+            "provider": "codex",
+            "taskId": task_id,
+            "repository": repository,
+            "requestNumber": issue,
+            "baseSha": base,
+            "runId": run_id,
+        }
+    ):
+        raise ArtifactError("saved cloud task does not match the request")
+    return task_id
+
+
+def prepare_cloud_handoff(
+    root: Path,
+    *,
+    run_id: int,
+    run_attempt: int,
+    repository: str,
+    issue: int,
+    base: str,
+    expected_sha256: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Bridge the saved cloud import to the same-run verifier inputs.
+
+    The caller supplies the original trusted capture digest and policy cap.
+    This read-only provenance check cannot establish provider authentication;
+    only the existing handoff renews the lease, after validating the files.
+    """
+    task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
+    proposal = proposal_run_dir(root, run_id=run_id, issue=issue) / "proposal"
+    source = proposal / "cloud-source.json"
+    if proposal.is_symlink() or not proposal.is_dir() or source.is_symlink() or not source.is_file():
+        raise ArtifactError("saved cloud source record is unavailable")
+    try:
+        saved = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArtifactError("saved cloud source record is unreadable") from error
+    if (
+        not isinstance(saved, dict)
+        or type(saved.get("schemaVersion")) is not int
+        or type(saved.get("requestNumber")) is not int
+        or saved
+        != {
+            "schemaVersion": 1,
+            "provider": "codex",
+            "taskId": task_id,
+            "repository": repository,
+            "requestNumber": issue,
+            "baseSha": base,
+            "patchSha256": expected_sha256,
+        }
+    ):
+        raise ArtifactError("saved cloud source does not match the original task and digest")
+    return prepare_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        ttl_minutes=ttl_minutes,
+    )
+
+
 def prepare_handoff(
     root: Path,
     *,

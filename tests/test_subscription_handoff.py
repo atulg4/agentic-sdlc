@@ -1,6 +1,7 @@
 """The coordinator's upload inputs are bound to the same live publishing run."""
 
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -10,8 +11,10 @@ from agentic_sdlc.artifact import ArtifactError, create_manifest, write_manifest
 from agentic_sdlc.leases import Lease, LeaseError
 from agentic_sdlc.subscription_handoff import (
     bind_cloud_task,
+    prepare_cloud_handoff,
     prepare_handoff,
     proposal_run_dir,
+    recover_cloud_task,
     reserve_cloud_capture,
 )
 
@@ -271,3 +274,98 @@ def test_corrupt_cloud_task_record_blocks_recovery(tmp_path):
             bind(tmp_path)
         assert record.read_text() == "{"
     renew.assert_called_once()
+
+
+def recover(root, **overrides):
+    options = {"run_id": RUN, "repository": REPO, "issue": ISSUE, "base": BASE}
+    return recover_cloud_task(root, **(options | overrides))
+
+
+def test_recovery_requires_original_task_record(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        reserve(tmp_path)
+        with pytest.raises(ArtifactError, match="reconcile the original"):
+            recover(tmp_path)
+        bind(tmp_path)
+        assert recover(tmp_path) == "task-original"
+        with pytest.raises(ArtifactError, match="does not match"):
+            recover(tmp_path, base="b" * 40)
+    assert renew.call_count == 2
+
+
+@pytest.fixture
+def cloud_saved(tmp_path, saved):
+    directory, _ = saved
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        bind(tmp_path)
+    source = {
+        "schemaVersion": 1,
+        "provider": "codex",
+        "taskId": "task-original",
+        "repository": REPO,
+        "requestNumber": ISSUE,
+        "baseSha": BASE,
+        "patchSha256": DIGEST,
+    }
+    write_manifest(source, directory / "cloud-source.json")
+    return directory, source
+
+
+def cloud_prepare(root, **overrides):
+    options = {
+        "run_id": RUN,
+        "run_attempt": 1,
+        "repository": REPO,
+        "issue": ISSUE,
+        "base": BASE,
+        "expected_sha256": DIGEST,
+        "max_patch_bytes": 1024,
+        "gh": object(),
+    }
+    return prepare_cloud_handoff(root, **(options | overrides))
+
+
+def test_cloud_handoff_reuses_original_task_on_retry(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        result = cloud_prepare(tmp_path, run_attempt=2)
+    renew.assert_called_once()
+    assert result.artifact_name == "subscription-proposal-17-123-2"
+    assert result.patch_sha256 == DIGEST
+    assert result.files == (directory / "change.patch", directory / "manifest.json")
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [{"taskId": "other-task"}, {"patchSha256": "b" * 64}, {"requestNumber": ISSUE + 1}],
+)
+def test_cloud_handoff_rejects_wrong_provenance(tmp_path, cloud_saved, replacement):
+    directory, source = cloud_saved
+    write_manifest(source | replacement, directory / "cloud-source.json")
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="original task and digest"),
+    ):
+        cloud_prepare(tmp_path)
+    renew.assert_not_called()
+
+
+def test_cloud_handoff_refuses_missing_source(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    (directory / "cloud-source.json").unlink()
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="source record is unavailable"),
+    ):
+        cloud_prepare(tmp_path)
+    renew.assert_not_called()
+
+
+def test_recovery_rejects_malformed_record(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        reserve(tmp_path)
+        record = bind(tmp_path)
+        record.write_text(json.dumps({"taskId": "task-original"}))
+        with pytest.raises(ArtifactError, match="does not match"):
+            recover(tmp_path)
+    assert renew.call_count == 2
