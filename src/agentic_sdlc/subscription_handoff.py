@@ -231,7 +231,12 @@ def prepare_cloud_handoff(
     task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
     proposal = proposal_run_dir(root, run_id=run_id, issue=issue) / "proposal"
     source = proposal / "cloud-source.json"
-    if proposal.is_symlink() or not proposal.is_dir() or source.is_symlink() or not source.is_file():
+    if (
+        proposal.is_symlink()
+        or not proposal.is_dir()
+        or source.is_symlink()
+        or not source.is_file()
+    ):
         raise ArtifactError("saved cloud source record is unavailable")
     try:
         saved = json.loads(source.read_text(encoding="utf-8"))
