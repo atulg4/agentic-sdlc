@@ -629,24 +629,10 @@ def prepare_handoff(
     )
 
 
-def write_cloud_actions_outputs(
-    root: Path,
-    *,
-    issue: int,
-    base: str,
-    max_patch_bytes: int,
-    gh: GhRunner,
-    environ: Mapping[str, str],
-    ttl_minutes: int = DEFAULT_TTL_MINUTES,
-) -> Handoff:
-    """Emit exact same-run upload inputs for an owner-controlled Actions producer.
-
-    Only a trusted caller may supply the real runner environment and policy
-    inputs. Recover the digest from the original export, not the manifest.
-    The caller uses the two explicit paths with the native upload-artifact
-    action, then passes proposal_sha256 to the saved-proposal receiver.
-    This step neither acquires a lease nor uploads or publishes anything.
-    """
+def _actions_handoff_context(
+    root: Path, *, issue: int, environ: Mapping[str, str]
+) -> tuple[int, int, str, Path]:
+    """Validate trusted runner identity and output destination before any lease or import."""
     if environ.get("GITHUB_ACTIONS") != "true":
         raise ArtifactError("handoff requires trusted Actions context")
     raw_run = environ.get("GITHUB_RUN_ID", "")
@@ -670,6 +656,30 @@ def write_cloud_actions_outputs(
         or output.resolve().is_relative_to(run_dir.resolve())
     ):
         raise ArtifactError("handoff requires a separate runner output file")
+    return run_id, run_attempt, repository, output
+
+
+def write_cloud_actions_outputs(
+    root: Path,
+    *,
+    issue: int,
+    base: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    environ: Mapping[str, str],
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Emit exact same-run upload inputs for an owner-controlled Actions producer.
+
+    Only a trusted caller may supply the real runner environment and policy
+    inputs. Recover the digest from the original export, not the manifest.
+    The caller uses the two explicit paths with the native upload-artifact
+    action, then passes proposal_sha256 to the saved-proposal receiver.
+    This step neither acquires a lease nor uploads or publishes anything.
+    """
+    run_id, run_attempt, repository, output = _actions_handoff_context(
+        root, issue=issue, environ=environ
+    )
     digest = recover_cloud_export_digest(
         root, run_id=run_id, repository=repository, issue=issue, base=base
     )
@@ -696,3 +706,55 @@ def write_cloud_actions_outputs(
     with os.fdopen(fd, "a", encoding="utf-8") as stream:
         stream.write(lines)
     return handoff
+
+
+def resume_cloud_actions_handoff(
+    root: Path,
+    *,
+    issue: int,
+    base: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    environ: Mapping[str, str],
+    importer: CloudProposalImporter,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Recover a captured cloud result and produce upload inputs for this Actions attempt.
+
+    The original task and digest come only from trusted durable records. Resume
+    never submits a task or asks a provider to regenerate an export. Missing
+    capture requires reconciliation by the authorized caller. The existing
+    importer, lease, verifier and output checks remain in force. No artifact is
+    uploaded and no PR is published by this function.
+    """
+    run_id, run_attempt, repository, _ = _actions_handoff_context(
+        root, issue=issue, environ=environ
+    )
+    task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
+    digest = recover_cloud_export_digest(
+        root, run_id=run_id, repository=repository, issue=issue, base=base
+    )
+    import_cloud_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        task_id=task_id,
+        patch=None,
+        expected_sha256=digest,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        importer=importer,
+        ttl_minutes=ttl_minutes,
+    )
+    return write_cloud_actions_outputs(
+        root,
+        issue=issue,
+        base=base,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        environ=environ,
+        ttl_minutes=ttl_minutes,
+    )
