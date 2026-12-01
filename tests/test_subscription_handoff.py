@@ -9,6 +9,7 @@ import pytest
 from agentic_sdlc.artifact import ArtifactError, create_manifest, write_manifest
 from agentic_sdlc.leases import Lease, LeaseError
 from agentic_sdlc.subscription_handoff import (
+    bind_cloud_task,
     prepare_handoff,
     proposal_run_dir,
     reserve_cloud_capture,
@@ -203,3 +204,70 @@ def test_reservation_refuses_symlinked_run_parent(tmp_path):
         reserve(tmp_path)
     renew.assert_not_called()
     assert list(destination.iterdir()) == []
+
+
+def bind(root, **overrides):
+    options = {
+        "run_id": RUN,
+        "repository": REPO,
+        "issue": ISSUE,
+        "base": BASE,
+        "task_id": "task-original",
+        "gh": object(),
+    }
+    return bind_cloud_task(root, **(options | overrides))
+
+
+def test_bind_original_cloud_task_and_resume(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        directory = reserve(tmp_path)
+        record = bind(tmp_path)
+        assert record == directory / "cloud-task.json"
+        before = (record.stat().st_ino, record.read_bytes())
+        assert bind(tmp_path) == record
+        assert (record.stat().st_ino, record.read_bytes()) == before
+        assert record.stat().st_mode & 0o077 == 0
+    assert renew.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"task_id": "task-replacement"}, {"base": "b" * 40}, {"repository": "owner/other"}],
+)
+def test_bound_task_cannot_be_replaced(tmp_path, overrides):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        reserve(tmp_path)
+        record = bind(tmp_path)
+        before = record.read_bytes()
+        with pytest.raises(ArtifactError, match="another cloud task"):
+            bind(tmp_path, **overrides)
+        assert record.read_bytes() == before
+    assert renew.call_count == 2
+
+
+def test_cloud_task_binding_requires_reservation_and_lease(tmp_path):
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="no reserved"),
+    ):
+        bind(tmp_path)
+    renew.assert_not_called()
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        directory = reserve(tmp_path)
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        pytest.raises(LeaseError),
+    ):
+        bind(tmp_path)
+    assert not (directory / "cloud-task.json").exists()
+
+
+def test_corrupt_cloud_task_record_blocks_recovery(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        directory = reserve(tmp_path)
+        record = directory / "cloud-task.json"
+        record.write_text("{")
+        with pytest.raises(ArtifactError, match="unreadable"):
+            bind(tmp_path)
+        assert record.read_text() == "{"
+    renew.assert_called_once()
