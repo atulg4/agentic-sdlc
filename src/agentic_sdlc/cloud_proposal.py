@@ -107,7 +107,14 @@ def import_cloud_proposal(
                 previous = json.loads(files[2].read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
                 raise ArtifactError("saved cloud source record is unreadable") from error
-            if previous != source:
+            # Python considers bool and float equal to some integers. A saved
+            # provenance record must retain the exact JSON integer types.
+            if (
+                not isinstance(previous, dict)
+                or type(previous.get("schemaVersion")) is not int
+                or type(previous.get("requestNumber")) is not int
+                or previous != source
+            ):
                 raise ArtifactError("existing cloud proposal belongs to another result")
             if not 0 < files[0].stat().st_size <= max_patch_bytes:
                 raise ArtifactError("saved cloud proposal is empty or oversized")
