@@ -79,3 +79,51 @@ def test_verify_manifest_rejects_self_consistent_empty_patch(tmp_path: Path) -> 
             expected_repository="owner/repository",
             expected_request_number=17,
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schemaVersion", True),
+        ("schemaVersion", 1.0),
+        ("requestNumber", True),
+        ("requestNumber", 1.0),
+        ("patchBytes", True),
+        ("patchBytes", 1.0),
+    ],
+)
+def test_manifest_rejects_noncanonical_integer_fields(
+    tmp_path: Path, field: str, value: bool | float
+) -> None:
+    patch = tmp_path / "change.patch"
+    manifest = tmp_path / "manifest.json"
+    patch.write_bytes(b"x")
+    document = create_manifest(
+        patch, base_sha="a" * 40, repository="owner/repository", request_number=1
+    )
+    document[field] = value
+    write_manifest(document, manifest)
+
+    with pytest.raises(ArtifactError):
+        verify_manifest(
+            patch,
+            manifest,
+            expected_base_sha="a" * 40,
+            expected_repository="owner/repository",
+            expected_request_number=1,
+        )
+
+
+@pytest.mark.parametrize("request_number", [True, 1.0])
+def test_create_manifest_rejects_noninteger_request(
+    tmp_path: Path, request_number: bool | float
+) -> None:
+    patch = tmp_path / "change.patch"
+    patch.write_bytes(b"x")
+    with pytest.raises(ArtifactError, match="request number"):
+        create_manifest(
+            patch,
+            base_sha="a" * 40,
+            repository="owner/repository",
+            request_number=request_number,
+        )
