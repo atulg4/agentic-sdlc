@@ -551,18 +551,23 @@ def _record_stage(
     envelope = _worker_envelope(kind)
     if kind in {"verification", "review"}:
         envelope["agentId"] = f"independent-{kind}"
+    runs = orchestrator.get(unit_id).runs
+    timestamp = max(
+        (run.finished_at for run in runs if run.finished_at),
+        default="2026-08-15T06:00:00Z",
+    )
     run = orchestrator.start_run(
         unit_id,
         kind,
         envelope,
-        event_key=f"test-{kind}-{len(orchestrator.get(unit_id).runs)}",
-        timestamp="2026-08-15T06:00:00Z",
+        event_key=f"test-{kind}-{len(runs)}",
+        timestamp=timestamp,
     )
     orchestrator.finish_run(
         unit_id,
         run.run_id,
         result=result,
-        timestamp="2026-08-15T06:00:00Z",
+        timestamp=timestamp,
         commit_sha=head,
     )
 
@@ -610,3 +615,120 @@ def test_review_requires_current_recorded_head() -> None:
     assert not advance("failed-review", "a" * 40).advanced
     _record_stage(orchestrator, unit_id, "review", "a" * 40)
     assert advance("reviewed", "a" * 40).to_state is WorkUnitState.READY_FOR_HUMAN_MERGE
+
+
+def test_overlapping_worker_and_verification_cannot_advance() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.DISPATCHED)
+    worker = orchestrator.start_run(
+        unit_id,
+        "implementation",
+        _worker_envelope("worker"),
+        event_key="worker",
+        timestamp="2026-08-15T06:01:00Z",
+    )
+    verifier = orchestrator.start_run(
+        unit_id,
+        "verification",
+        _worker_envelope("verifier"),
+        event_key="verifier",
+        timestamp="2026-08-15T06:02:00Z",
+    )
+    for run, timestamp in (
+        (worker, "2026-08-15T06:03:00Z"),
+        (verifier, "2026-08-15T06:04:00Z"),
+    ):
+        orchestrator.finish_run(
+            unit_id, run.run_id, result="succeeded", timestamp=timestamp, commit_sha="a" * 40
+        )
+    assert driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:05:00Z",
+        event_key="worker-passed",
+        autonomy=_autonomy_ready(),
+        implementation=StageResult.PASSED,
+        candidate_head="a" * 40,
+    ).to_state is WorkUnitState.VERIFYING
+    assert not driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:05:00Z",
+        event_key="overlapping-verification",
+        autonomy=_autonomy_ready(),
+        verification=StageResult.PASSED,
+        candidate_head="a" * 40,
+    ).advanced
+
+
+def test_overlapping_verification_and_review_cannot_advance() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.REVIEWING)
+    verifier = orchestrator.start_run(
+        unit_id,
+        "verification",
+        _worker_envelope("fresh-verifier"),
+        event_key="fresh-verifier",
+        timestamp="2026-08-15T06:01:00Z",
+    )
+    reviewer = orchestrator.start_run(
+        unit_id,
+        "review",
+        {**_worker_envelope("reviewer"), "agentId": "independent-reviewer"},
+        event_key="reviewer",
+        timestamp="2026-08-15T06:02:00Z",
+    )
+    for run, timestamp in (
+        (reviewer, "2026-08-15T06:03:00Z"),
+        (verifier, "2026-08-15T06:04:00Z"),
+    ):
+        orchestrator.finish_run(
+            unit_id, run.run_id, result="succeeded", timestamp=timestamp, commit_sha="a" * 40
+        )
+    assert not driver.advance(
+        unit_id,
+        timestamp="2026-08-15T06:05:00Z",
+        event_key="overlapping-review",
+        autonomy=_autonomy_ready(),
+        review=StageResult.PASSED,
+        candidate_head="a" * 40,
+    ).advanced
+
+
+def test_human_resume_after_repair_exhaustion_uses_new_worker() -> None:
+    driver, orchestrator, unit_id = _driver_at(WorkUnitState.VERIFYING, max_repair_cycles=1)
+
+    def advance(event: str, head: str, **outcomes: StageResult):
+        return driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:01:00Z",
+            event_key=event,
+            autonomy=_autonomy_ready(),
+            candidate_head=head,
+            **outcomes,
+        )
+
+    _record_stage(orchestrator, unit_id, "verification", "a" * 40, result="failed")
+    assert advance("fail", "a" * 40, verification=StageResult.FAILED).to_state is (
+        WorkUnitState.REPAIR_NEEDED
+    )
+    _record_stage(orchestrator, unit_id, "repair", "b" * 40)
+    assert advance("repair", "b" * 40, repair=StageResult.PASSED).to_state is (
+        WorkUnitState.RE_REVIEWING
+    )
+    _record_stage(orchestrator, unit_id, "verification", "b" * 40, result="failed")
+    assert advance("exhausted", "b" * 40, verification=StageResult.FAILED).to_state is (
+        WorkUnitState.BLOCKED
+    )
+    orchestrator.transition(
+        unit_id,
+        WorkUnitState.DISPATCHED,
+        actor="owner",
+        actor_kind="human",
+        event_key="resume",
+        timestamp="2026-08-15T06:01:00Z",
+    )
+    _record_stage(orchestrator, unit_id, "implementation", "c" * 40)
+    assert advance("resumed", "c" * 40, implementation=StageResult.PASSED).to_state is (
+        WorkUnitState.VERIFYING
+    )
+    _record_stage(orchestrator, unit_id, "verification", "c" * 40)
+    assert advance("verified", "c" * 40, verification=StageResult.PASSED).to_state is (
+        WorkUnitState.REVIEWING
+    )
