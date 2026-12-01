@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -584,3 +585,72 @@ def prepare_handoff(
         patch_sha256=verified["patchSha256"],
         files=(patch, manifest),
     )
+
+
+def write_cloud_actions_outputs(
+    root: Path,
+    *,
+    issue: int,
+    base: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    environ: Mapping[str, str],
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Emit exact same-run upload inputs for an owner-controlled Actions producer.
+
+    Only a trusted caller may supply the real runner environment and policy
+    inputs. Recover the digest from the original export, not the manifest.
+    The caller uses the two explicit paths with the native upload-artifact
+    action, then passes proposal_sha256 to the saved-proposal receiver.
+    This step neither acquires a lease nor uploads or publishes anything.
+    """
+    if environ.get("GITHUB_ACTIONS") != "true":
+        raise ArtifactError("handoff requires trusted Actions context")
+    raw_run = environ.get("GITHUB_RUN_ID", "")
+    raw_attempt = environ.get("GITHUB_RUN_ATTEMPT", "")
+    if not all(re.fullmatch(r"[1-9][0-9]{0,19}", v) for v in (raw_run, raw_attempt)):
+        raise ArtifactError("handoff requires canonical Actions run and attempt")
+    run_id, run_attempt = int(raw_run), int(raw_attempt)
+    repository = environ.get("GITHUB_REPOSITORY", "")
+    output = Path(environ.get("GITHUB_OUTPUT", ""))
+    run_dir = proposal_run_dir(root, run_id=run_id, issue=issue)
+    # The upload action interprets paths as glob patterns. Permit only literal
+    # paths, with no control characters or output-file line delimiters.
+    if not root.is_absolute() or any(
+        c in "*?[]!{}\\" or ord(c) < 32 or ord(c) == 127 for c in str(root)
+    ):
+        raise ArtifactError("upload requires a literal absolute capture path")
+    if (
+        not output.is_absolute()
+        or output.is_symlink()
+        or not output.is_file()
+        or output.resolve().is_relative_to(run_dir.resolve())
+    ):
+        raise ArtifactError("handoff requires a separate runner output file")
+    digest = recover_cloud_export_digest(
+        root, run_id=run_id, repository=repository, issue=issue, base=base
+    )
+    handoff = prepare_cloud_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        expected_sha256=digest,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        ttl_minutes=ttl_minutes,
+    )
+    patch, manifest = handoff.files
+    lines = (
+        f"artifact_name={handoff.artifact_name}\n"
+        f"proposal_sha256={handoff.patch_sha256}\n"
+        f"patch_path={patch}\n"
+        f"manifest_path={manifest}\n"
+    )
+    fd = os.open(output, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    with os.fdopen(fd, "a", encoding="utf-8") as stream:
+        stream.write(lines)
+    return handoff
