@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,6 +80,91 @@ def reserve_cloud_capture(
         finally:
             os.close(fd)
     return directory
+
+
+def bind_cloud_task(
+    root: Path,
+    *,
+    run_id: int,
+    repository: str,
+    issue: int,
+    base: str,
+    task_id: str,
+    gh: GhRunner,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Path:
+    """Persist the observed provider task ID before exporting its patch.
+
+    The caller must obtain this ID from its authenticated provider session.
+    A reservation without a task record is ambiguous after interruption: the
+    caller must reconcile the original submission, not launch a replacement.
+    This record is private provenance, not proof of execution or authority.
+    """
+    if (
+        not isinstance(repository, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        or not isinstance(base, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", base)
+        or not isinstance(task_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", task_id)
+    ):
+        raise ArtifactError("cloud task binding requires exact request and task identity")
+    directory = proposal_run_dir(root, run_id=run_id, issue=issue)
+    if any(
+        path.is_symlink() or not path.is_dir()
+        for path in (root, directory.parent, directory)
+    ):
+        raise ArtifactError("no reserved cloud capture to bind")
+    record = directory / "cloud-task.json"
+    identity = {
+        "schemaVersion": 1,
+        "provider": "codex",
+        "taskId": task_id,
+        "repository": repository,
+        "requestNumber": issue,
+        "baseSha": base,
+        "runId": run_id,
+    }
+
+    def check_existing() -> bool:
+        if record.is_symlink() or (record.exists() and not record.is_file()):
+            raise ArtifactError("saved cloud task record is unreadable")
+        if not record.exists():
+            return False
+        try:
+            previous = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ArtifactError("saved cloud task record is unreadable") from error
+        if previous != identity:
+            raise ArtifactError("reservation belongs to another cloud task")
+        return True
+
+    check_existing()
+    reserve_cloud_capture(
+        root,
+        run_id=run_id,
+        repository=repository,
+        issue=issue,
+        gh=gh,
+        resume=True,
+        ttl_minutes=ttl_minutes,
+    )
+    if not check_existing():
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory) as stage:
+            json.dump(identity, stage, sort_keys=True)
+            stage.flush()
+            os.fsync(stage.fileno())
+            try:
+                os.link(stage.name, record)
+            except FileExistsError:
+                if not check_existing():
+                    raise ArtifactError("cloud task binding disappeared") from None
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return record
 
 
 def prepare_handoff(
