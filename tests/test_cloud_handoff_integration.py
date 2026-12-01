@@ -35,9 +35,7 @@ def identity():
 
 
 def setup_capture(root):
-    directory = reserve_cloud_capture(
-        root, run_id=RUN, repository=REPO, issue=ISSUE, gh=object()
-    )
+    directory = reserve_cloud_capture(root, run_id=RUN, repository=REPO, issue=ISSUE, gh=object())
     bind_cloud_task(root, **identity(), task_id=TASK, gh=object())
     return directory
 
