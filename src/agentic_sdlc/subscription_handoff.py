@@ -708,6 +708,59 @@ def write_cloud_actions_outputs(
     return handoff
 
 
+def capture_cloud_actions_handoff(
+    root: Path,
+    *,
+    issue: int,
+    base: str,
+    task_id: str,
+    patch: bytes,
+    expected_sha256: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    environ: Mapping[str, str],
+    importer: CloudProposalImporter,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Capture an authenticated original export and prepare this attempt's upload.
+
+    The trusted caller must already have reserved the run, bound the observed
+    provider task, and obtained the actual bytes and digest from that task.
+    This entrypoint never submits a task, authenticates, or uploads anything.
+    After an interruption use resume_cloud_actions_handoff instead of
+    obtaining a new result. Both paths derive identity from Actions context.
+    """
+    run_id, run_attempt, repository, _ = _actions_handoff_context(
+        root, issue=issue, environ=environ
+    )
+    if not isinstance(patch, bytes):
+        raise ArtifactError("capture requires the original provider patch bytes")
+    import_cloud_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        task_id=task_id,
+        patch=patch,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        importer=importer,
+        ttl_minutes=ttl_minutes,
+    )
+    return write_cloud_actions_outputs(
+        root,
+        issue=issue,
+        base=base,
+        max_patch_bytes=max_patch_bytes,
+        gh=gh,
+        environ=environ,
+        ttl_minutes=ttl_minutes,
+    )
+
+
 def resume_cloud_actions_handoff(
     root: Path,
     *,
