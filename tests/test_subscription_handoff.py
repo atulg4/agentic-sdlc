@@ -10,10 +10,12 @@ import pytest
 from agentic_sdlc.artifact import ArtifactError, create_manifest, write_manifest
 from agentic_sdlc.leases import Lease, LeaseError
 from agentic_sdlc.subscription_handoff import (
+    bind_cloud_export_digest,
     bind_cloud_task,
     prepare_cloud_handoff,
     prepare_handoff,
     proposal_run_dir,
+    recover_cloud_export_digest,
     recover_cloud_task,
     reserve_cloud_capture,
 )
@@ -294,10 +296,17 @@ def test_recovery_requires_original_task_record(tmp_path):
 
 
 @pytest.fixture
-def cloud_saved(tmp_path, saved):
-    directory, _ = saved
+def cloud_saved(tmp_path):
     with patch("agentic_sdlc.subscription_handoff.renew"):
+        run_dir = reserve(tmp_path)
         bind(tmp_path)
+        bind_export(tmp_path)
+    directory = run_dir / "proposal"
+    directory.mkdir()
+    proposed = directory / "change.patch"
+    proposed.write_bytes(b"saved patch")
+    manifest = create_manifest(proposed, base_sha=BASE, repository=REPO, request_number=ISSUE)
+    write_manifest(manifest, directory / "manifest.json")
     source = {
         "schemaVersion": 1,
         "provider": "codex",
@@ -369,3 +378,92 @@ def test_recovery_rejects_malformed_record(tmp_path):
         with pytest.raises(ArtifactError, match="does not match"):
             recover(tmp_path)
     assert renew.call_count == 2
+
+
+def bind_export(root, **overrides):
+    options = {
+        "run_id": RUN,
+        "repository": REPO,
+        "issue": ISSUE,
+        "base": BASE,
+        "task_id": "task-original",
+        "expected_sha256": DIGEST,
+        "gh": object(),
+    }
+    return bind_cloud_export_digest(root, **(options | overrides))
+
+
+def recover_export(root):
+    return recover_cloud_export_digest(
+        root, run_id=RUN, repository=REPO, issue=ISSUE, base=BASE
+    )
+
+
+def test_capture_digest_is_durable_and_immutable(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        run_dir = reserve(tmp_path)
+        bind(tmp_path)
+        record = bind_export(tmp_path)
+        before = (record.stat().st_ino, record.read_bytes())
+        assert record == run_dir / "cloud-export.json"
+        assert recover_export(tmp_path) == DIGEST
+        assert bind_export(tmp_path) == record
+        with pytest.raises(ArtifactError, match="another cloud export"):
+            bind_export(tmp_path, expected_sha256="b" * 64)
+        assert (record.stat().st_ino, record.read_bytes()) == before
+    assert renew.call_count == 4
+
+
+def test_export_binding_rejects_wrong_task_and_denied_lease(tmp_path):
+    with patch("agentic_sdlc.subscription_handoff.renew"):
+        run_dir = reserve(tmp_path)
+        bind(tmp_path)
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        with pytest.raises(ArtifactError, match="original cloud task"):
+            bind_export(tmp_path, task_id="task-other")
+        renew.assert_not_called()
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew", side_effect=LeaseError("not leased")),
+        pytest.raises(LeaseError),
+    ):
+        bind_export(tmp_path)
+    assert not (run_dir / "cloud-export.json").exists()
+
+
+def test_missing_original_digest_does_not_trust_existing_proposal(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    (directory.parent / "cloud-export.json").unlink()
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        with pytest.raises(ArtifactError, match="saved cloud export"):
+            cloud_prepare(tmp_path)
+        with pytest.raises(ArtifactError, match="before import"):
+            bind_export(tmp_path)
+        renew.assert_not_called()
+
+
+def test_cloud_handoff_refuses_replaced_digest_and_proposal(tmp_path, cloud_saved):
+    directory, source = cloud_saved
+    proposed = directory / "change.patch"
+    proposed.write_bytes(b"replacement patch")
+    replacement = create_manifest(proposed, base_sha=BASE, repository=REPO, request_number=ISSUE)
+    write_manifest(replacement, directory / "manifest.json")
+    digest = replacement["patchSha256"]
+    write_manifest(source | {"patchSha256": digest}, directory / "cloud-source.json")
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="original cloud export"),
+    ):
+        cloud_prepare(tmp_path, expected_sha256=digest)
+    renew.assert_not_called()
+
+
+def test_corrupt_export_record_blocks_recovery(tmp_path, cloud_saved):
+    directory, _ = cloud_saved
+    record = directory.parent / "cloud-export.json"
+    record.write_text("{")
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        pytest.raises(ArtifactError, match="saved cloud export"),
+    ):
+        cloud_prepare(tmp_path)
+    renew.assert_not_called()
