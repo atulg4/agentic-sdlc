@@ -39,7 +39,7 @@ def create_manifest(
         raise ArtifactError("base SHA must be 40 lowercase hexadecimal characters")
     if not _REPOSITORY.fullmatch(repository):
         raise ArtifactError("repository must use owner/name format")
-    if request_number < 1:
+    if type(request_number) is not int or request_number < 1:
         raise ArtifactError("request number must be positive")
     size = patch_path.stat().st_size
     if size < 1:
@@ -73,8 +73,16 @@ def verify_manifest(
         document = json.loads(Path(manifest).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ArtifactError("patch manifest is unreadable") from error
-    if not isinstance(document, dict) or document.get("schemaVersion") != 1:
+    if (
+        not isinstance(document, dict)
+        or type(document.get("schemaVersion")) is not int
+        or document["schemaVersion"] != 1
+    ):
         raise ArtifactError("unsupported patch manifest")
+    for field in ("requestNumber", "patchBytes"):
+        value = document.get(field)
+        if type(value) is not int or value < 0 or (field == "requestNumber" and value == 0):
+            raise ArtifactError(f"invalid patch manifest integer: {field}")
 
     patch_path = Path(patch)
     if not patch_path.is_file():
