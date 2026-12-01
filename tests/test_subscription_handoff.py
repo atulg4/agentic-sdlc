@@ -254,6 +254,28 @@ def test_bound_task_cannot_be_replaced(tmp_path, overrides):
     assert renew.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"schemaVersion": True},
+        {"schemaVersion": 1.0},
+        {"requestNumber": float(ISSUE)},
+        {"runId": float(RUN)},
+    ],
+)
+def test_cloud_task_rebind_rejects_noninteger_saved_identity(tmp_path, overrides):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
+        reserve(tmp_path)
+        record = bind(tmp_path)
+        saved = json.loads(record.read_text())
+        record.write_text(json.dumps(saved | overrides))
+        before = record.read_bytes()
+        with pytest.raises(ArtifactError, match="another cloud task"):
+            bind(tmp_path)
+        assert record.read_bytes() == before
+    assert renew.call_count == 2
+
+
 def test_cloud_task_binding_requires_reservation_and_lease(tmp_path):
     with (
         patch("agentic_sdlc.subscription_handoff.renew") as renew,
