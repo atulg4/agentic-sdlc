@@ -655,12 +655,9 @@ def _actions_handoff_context(
     resolved_output = output.resolve()
     # Keep output writes out of every run's private capture, not just this
     # issue's directory. Reject hardlinks that could alias a private file.
-    if (
-        output.stat().st_nlink != 1
-        or (
-            resolved_output.is_relative_to(resolved_root)
-            and resolved_output.relative_to(resolved_root).parts[0].startswith("run-")
-        )
+    if output.stat().st_nlink != 1 or (
+        resolved_output.is_relative_to(resolved_root)
+        and resolved_output.relative_to(resolved_root).parts[0].startswith("run-")
     ):
         raise ArtifactError("handoff requires a separate runner output file")
     return run_id, run_attempt, repository, output
