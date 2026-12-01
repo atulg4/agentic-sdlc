@@ -640,14 +640,17 @@ def test_overlapping_worker_and_verification_cannot_advance() -> None:
         orchestrator.finish_run(
             unit_id, run.run_id, result="succeeded", timestamp=timestamp, commit_sha="a" * 40
         )
-    assert driver.advance(
-        unit_id,
-        timestamp="2026-08-15T06:05:00Z",
-        event_key="worker-passed",
-        autonomy=_autonomy_ready(),
-        implementation=StageResult.PASSED,
-        candidate_head="a" * 40,
-    ).to_state is WorkUnitState.VERIFYING
+    assert (
+        driver.advance(
+            unit_id,
+            timestamp="2026-08-15T06:05:00Z",
+            event_key="worker-passed",
+            autonomy=_autonomy_ready(),
+            implementation=StageResult.PASSED,
+            candidate_head="a" * 40,
+        ).to_state
+        is WorkUnitState.VERIFYING
+    )
     assert not driver.advance(
         unit_id,
         timestamp="2026-08-15T06:05:00Z",
