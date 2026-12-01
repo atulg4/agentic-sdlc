@@ -209,6 +209,136 @@ def recover_cloud_task(
     return task_id
 
 
+def _export_identity(
+    *, task_id: str, repository: str, issue: int, base: str, run_id: int, digest: str
+) -> dict:
+    return {
+        "schemaVersion": 1,
+        "provider": "codex",
+        "taskId": task_id,
+        "repository": repository,
+        "requestNumber": issue,
+        "baseSha": base,
+        "runId": run_id,
+        "patchSha256": digest,
+    }
+
+
+def recover_cloud_export_digest(
+    root: Path,
+    *,
+    run_id: int,
+    repository: str,
+    issue: int,
+    base: str,
+) -> str:
+    """Recover the trusted capture digest independently of the imported proposal."""
+    task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
+    record = proposal_run_dir(root, run_id=run_id, issue=issue) / "cloud-export.json"
+    if record.is_symlink() or not record.is_file():
+        raise ArtifactError("no saved cloud export digest")
+    try:
+        saved = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArtifactError("saved cloud export record is unreadable") from error
+    digest = saved.get("patchSha256") if isinstance(saved, dict) else None
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or type(saved.get("schemaVersion")) is not int
+        or type(saved.get("requestNumber")) is not int
+        or type(saved.get("runId")) is not int
+        or saved
+        != _export_identity(
+            task_id=task_id,
+            repository=repository,
+            issue=issue,
+            base=base,
+            run_id=run_id,
+            digest=digest,
+        )
+    ):
+        raise ArtifactError("saved cloud export does not match the original task")
+    return digest
+
+
+def bind_cloud_export_digest(
+    root: Path,
+    *,
+    run_id: int,
+    repository: str,
+    issue: int,
+    base: str,
+    task_id: str,
+    expected_sha256: str,
+    gh: GhRunner,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Path:
+    """Persist a trusted provider export digest before importing the patch.
+
+    The caller obtains this digest from the authenticated original task's
+    export, never from a proposal or worker receipt. This record is not an
+    attestation or provider observation. Resume may only reuse the same digest.
+    """
+    original = recover_cloud_task(
+        root, run_id=run_id, repository=repository, issue=issue, base=base
+    )
+    if task_id != original:
+        raise ArtifactError("export must belong to the original cloud task")
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ArtifactError("export requires the original capture digest")
+    directory = proposal_run_dir(root, run_id=run_id, issue=issue)
+    record = directory / "cloud-export.json"
+    identity = _export_identity(
+        task_id=original,
+        repository=repository,
+        issue=issue,
+        base=base,
+        run_id=run_id,
+        digest=expected_sha256,
+    )
+
+    def check_existing() -> bool:
+        if record.exists() or record.is_symlink():
+            prior = recover_cloud_export_digest(
+                root, run_id=run_id, repository=repository, issue=issue, base=base
+            )
+            if prior != expected_sha256:
+                raise ArtifactError("reservation belongs to another cloud export")
+            return True
+        proposal = directory / "proposal"
+        if proposal.exists() or proposal.is_symlink():
+            raise ArtifactError("cloud export digest must be recorded before import")
+        return False
+
+    check_existing()
+    reserve_cloud_capture(
+        root,
+        run_id=run_id,
+        repository=repository,
+        issue=issue,
+        gh=gh,
+        resume=True,
+        ttl_minutes=ttl_minutes,
+    )
+    if not check_existing():
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory) as stage:
+            json.dump(identity, stage, sort_keys=True)
+            stage.flush()
+            os.fsync(stage.fileno())
+            try:
+                os.link(stage.name, record)
+            except FileExistsError:
+                if not check_existing():
+                    raise ArtifactError("cloud export binding disappeared") from None
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return record
+
+
 def prepare_cloud_handoff(
     root: Path,
     *,
@@ -225,10 +355,16 @@ def prepare_cloud_handoff(
     """Bridge the saved cloud import to the same-run verifier inputs.
 
     The caller supplies the original trusted capture digest and policy cap.
+    The digest must also match the independently persisted export record.
     This read-only provenance check cannot establish provider authentication;
     only the existing handoff renews the lease, after validating the files.
     """
     task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
+    digest = recover_cloud_export_digest(
+        root, run_id=run_id, repository=repository, issue=issue, base=base
+    )
+    if expected_sha256 != digest:
+        raise ArtifactError("handoff digest differs from the original cloud export")
     proposal = proposal_run_dir(root, run_id=run_id, issue=issue) / "proposal"
     source = proposal / "cloud-source.json"
     if (
