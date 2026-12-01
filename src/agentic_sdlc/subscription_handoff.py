@@ -135,7 +135,13 @@ def bind_cloud_task(
             previous = json.loads(record.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise ArtifactError("saved cloud task record is unreadable") from error
-        if previous != identity:
+        if (
+            not isinstance(previous, dict)
+            or type(previous.get("schemaVersion")) is not int
+            or type(previous.get("requestNumber")) is not int
+            or type(previous.get("runId")) is not int
+            or previous != identity
+        ):
             raise ArtifactError("reservation belongs to another cloud task")
         return True
 
