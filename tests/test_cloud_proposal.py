@@ -98,6 +98,22 @@ def test_invalid_export_creates_no_proposal(tmp_path, overrides):
     assert not (tmp_path / "proposal").exists()
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [("schemaVersion", True), ("schemaVersion", 1.0), ("requestNumber", 42.0)],
+)
+def test_saved_source_requires_exact_integer_identity(tmp_path, field, invalid):
+    recover(tmp_path)
+    source = tmp_path / "proposal" / "cloud-source.json"
+    record = json.loads(source.read_text())
+    record[field] = invalid
+    source.write_text(json.dumps(record))
+    before = source.read_bytes()
+    with pytest.raises(ArtifactError, match="existing cloud proposal"):
+        recover(tmp_path, patch=None)
+    assert source.read_bytes() == before
+
+
 def test_corrupt_saved_result_is_not_replaced(tmp_path):
     recover(tmp_path)
     patch = tmp_path / "proposal" / "change.patch"
