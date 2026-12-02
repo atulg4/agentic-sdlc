@@ -57,6 +57,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.login = (b"", b"Logged in using ChatGPT\n")
         self.listed = (b'{"tasks":[]}', b"")
         self.receipt = (b"https://chatgpt.com/codex/tasks/task_e_123\n", b"")
+        output = self.root / "actions-output"
+        output.touch()
+        self.actions_env = {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REPOSITORY": self.job.repository,
+            "GITHUB_RUN_ID": str(self.job.run_id),
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_OUTPUT": str(output),
+        }
 
     async def test_submit_restart_status_and_export(self):
         diff = b"diff --git a/file b/file\n+value\r\n"
@@ -189,6 +198,29 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             )
         self.cli.run.assert_not_called()
 
+    async def test_invalid_handoff_context_never_invokes_worker(self):
+        private_dir = self.root / "run-999"
+        private_dir.mkdir()
+        private_file = private_dir / "private"
+        private_file.touch()
+        for updates in (
+            {"GITHUB_RUN_ATTEMPT": ""},
+            {"GITHUB_RUN_ATTEMPT": "01"},
+            {"GITHUB_OUTPUT": ""},
+            {"GITHUB_OUTPUT": str(self.root / "missing")},
+            {"GITHUB_OUTPUT": str(private_file)},
+        ):
+            with self.subTest(updates=updates), self.assertRaises(ArtifactError):
+                await deliver_cloud_subscription(
+                    self.provider,
+                    self.job,
+                    environ=self.actions_env | updates,
+                    importer=Mock(),
+                )
+        self.cli.run.assert_not_called()
+        self.auth.assert_not_called()
+        self.renew.assert_not_called()
+
     async def test_accepted_id_survives_binding_error(self):
         self.cli.run.side_effect = [self.login, self.listed, self.receipt]
         with (
@@ -208,11 +240,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             (b"[PENDING] task", b""),
             (b"[ERROR] task", b""),
         ]
-        env = {
-            "GITHUB_ACTIONS": "true",
-            "GITHUB_REPOSITORY": self.job.repository,
-            "GITHUB_RUN_ID": str(self.job.run_id),
-        }
+        env = self.actions_env
         importer = Mock()
         for expected in ("pending", "error"):
             task, status, handoff = await deliver_cloud_subscription(
@@ -246,11 +274,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             (b"[READY] task", b""),
             (exported, b""),
         ]
-        env = {
-            "GITHUB_ACTIONS": "true",
-            "GITHUB_REPOSITORY": self.job.repository,
-            "GITHUB_RUN_ID": str(self.job.run_id),
-        }
+        env = self.actions_env
         with patch("agentic_sdlc.worker_delivery.capture_cloud_actions_handoff") as capture:
             task, state, result = await deliver_cloud_subscription(
                 self.provider,

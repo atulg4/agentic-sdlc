@@ -18,6 +18,7 @@ from .executors import ExecutorProfile
 from .subscription_handoff import (
     CloudProposalImporter,
     Handoff,
+    _actions_handoff_context,
     capture_cloud_actions_handoff,
     proposal_run_dir,
     resume_cloud_actions_handoff,
@@ -206,6 +207,8 @@ async def deliver_cloud_subscription(
         or environ.get("GITHUB_RUN_ID") != str(job.run_id)
     ):
         raise ProviderError("capture belongs to a different coordinator run")
+    # Refuse an unusable same-run publication context before consuming worker capacity.
+    _actions_handoff_context(provider.root, issue=job.issue, environ=environ)
     task = await provider.submit_or_resume(job)
     directory = proposal_run_dir(provider.root, run_id=job.run_id, issue=job.issue)
     params = dict(
