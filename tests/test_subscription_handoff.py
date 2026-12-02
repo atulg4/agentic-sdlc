@@ -1003,9 +1003,7 @@ def test_actions_output_cannot_corrupt_another_capture(tmp_path, cloud_saved, al
 @pytest.mark.parametrize(
     "corruption", ["patch", "missing-manifest", "source", "oversize", "symlink"]
 )
-def test_resume_rejects_invalid_existing_proposal_before_renewal(
-    tmp_path, cloud_saved, corruption
-):
+def test_resume_rejects_invalid_existing_proposal_before_renewal(tmp_path, cloud_saved, corruption):
     directory, source = cloud_saved
     if corruption == "patch":
         (directory / "change.patch").write_bytes(b"corrupt")
