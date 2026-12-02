@@ -103,9 +103,14 @@ def deliver_subscription(
     codex_path: str = "codex",
 ) -> dict:
     """Capture a proposal. The trusted caller owns the lease, verification and publication."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or issue < 1:
+    if (
+        not isinstance(repository, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        or type(issue) is not int
+        or issue < 1
+    ):
         raise ArtifactError("delivery requires a repository and positive issue number")
-    if not re.fullmatch(r"[0-9a-f]{40}", base):
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ArtifactError("delivery requires the exact base commit")
     directory = run_dir.resolve()
     checkout = worktree.resolve()
@@ -153,8 +158,15 @@ def deliver_subscription(
                 codex_path=codex_path,
             )
         else:
-            stored = json.loads(request.read_text())
-            if any(stored.get(key) != value for key, value in identity.items()):
+            try:
+                stored = json.loads(request.read_text())
+            except (OSError, ValueError) as error:
+                raise ArtifactError("saved delivery request is unreadable") from error
+            if (
+                not isinstance(stored, dict)
+                or type(stored.get("requestNumber")) is not int
+                or any(stored.get(key) != value for key, value in identity.items())
+            ):
                 raise ArtifactError("saved delivery belongs to a different request or base")
             turn = json.loads((directory / "turn" / "status.json").read_text())
         if turn.get("status") != "completed":
