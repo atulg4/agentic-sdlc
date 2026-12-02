@@ -17,6 +17,7 @@ from agentic_sdlc.codex_cloud_provider import (
     Reconcile,
 )
 from agentic_sdlc.executors import RouteDecision, RouteStatus
+from agentic_sdlc.subscription_handoff import bind_cloud_task, reserve_cloud_capture
 from agentic_sdlc.worker_delivery import deliver_cloud_subscription
 
 
@@ -119,6 +120,31 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ArtifactError):
                 await self.provider.submit_or_resume(job)
             self.assertEqual(self.cli.run.await_count, count)
+
+    async def test_legacy_task_id_cannot_resume_cloud_handoff(self):
+        directory = reserve_cloud_capture(
+            self.root,
+            run_id=self.job.run_id,
+            repository=self.job.repository,
+            issue=self.job.issue,
+            gh=self.provider.gh,
+        )
+        bind_cloud_task(
+            self.root, **self.job.identity(), task_id="legacy-session-123", gh=self.provider.gh
+        )
+        (directory / "cloud-export.json").touch()
+        self.renew.reset_mock()
+        with patch("agentic_sdlc.worker_delivery.resume_cloud_actions_handoff") as resume:
+            with self.assertRaisesRegex(ProviderError, "invalid Codex Cloud task ID"):
+                await deliver_cloud_subscription(
+                    self.provider,
+                    self.job,
+                    environ=self.actions_env,
+                    importer=Mock(),
+                )
+            resume.assert_not_called()
+        self.cli.run.assert_not_called()
+        self.renew.assert_not_called()
 
     async def test_approval_denied(self):
         self.auth.side_effect = PermissionError()
