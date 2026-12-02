@@ -28,6 +28,7 @@ from .capacity_metrics import (
 )
 from .checkpoints import CheckpointError, read_checkpoint_snapshot
 from .claude_cloud import add_commands as add_claude_cloud_commands
+from .codex_github_cloud import add_commands as add_codex_cloud_commands
 from .context_builder import (
     DEFAULT_PACKET_BYTES,
     ContextBuilderError,
@@ -4148,6 +4149,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     add_claude_cloud_commands(commands)
+    add_codex_cloud_commands(commands)
 
     validate = commands.add_parser("validate-task")
     validate.add_argument("--config", required=True)

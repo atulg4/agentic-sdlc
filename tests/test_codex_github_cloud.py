@@ -1,0 +1,161 @@
+"""Subscription issue dispatch must survive retries and distinguish evidence from acceptance."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from agentic_sdlc.codex_github_cloud import CloudIssue, dispatch, refresh
+from agentic_sdlc.onboard import OnboardError
+
+SHA = "a" * 40
+BOT = {"id": 199175422, "login": "chatgpt-codex-connector[bot]"}
+ACTOR = {"id": 42, "login": "owner"}
+LINK = "https://chatgpt.com/s/cd_" + "c" * 32
+
+
+class GitHub:
+    def __init__(self):
+        self.comments = []
+        self.lose_response = False
+
+    def __call__(self, args, input=None):
+        path = args[1]
+        if path == "user":
+            return json.dumps(ACTOR)
+        if "--input" in args:
+            comment = {"id": 201, "user": ACTOR, **json.loads(input)}
+            self.comments.append(comment)
+            if self.lose_response:
+                raise OnboardError("unavailable")
+            return json.dumps(comment)
+        if "--paginate" in args:
+            return json.dumps([[], self.comments])
+        if "/commits/" in path:
+            return json.dumps({"sha": SHA})
+        return json.dumps({"state": "open", "number": int(path.rsplit("/", 1)[1])})
+
+
+def issue(number=1):
+    return CloudIssue("Atul/Market", number, SHA, "Run the two offline tests.")
+
+
+def test_ambiguous_post_recovered_without_duplicate(tmp_path):
+    gh = GitHub()
+    gh.lose_response = True
+    path = tmp_path / "runs.db"
+    task = issue()
+    with pytest.raises(ValueError, match="ambiguous"):
+        dispatch(path, task, gh=gh)
+    record = dispatch(path, task, gh=gh)
+    assert record["state"] == "reserved"
+    assert len(gh.comments) == 1
+    record = refresh(path, task.request_id, gh=gh)
+    assert record["state"] == "submitted"
+    assert record["trigger_id"] == 201
+
+
+def test_terminal_receipt_requires_sender_task_revision_and_link(tmp_path):
+    gh = GitHub()
+    path = tmp_path / "runs.db"
+    task = issue()
+    dispatch(path, task, gh=gh)
+    line = f"FORGE_RESULT {task.request_id} {SHA} FAILED"
+    body = f"{line}\nTests failed\n[View task →]({LINK})"
+    for n, (user, content) in enumerate(
+        [
+            (ACTOR, body),
+            (BOT, body.replace(SHA, "b" * 40)),
+            (BOT, body.replace("chatgpt.com/", "chatgpt.com.example/")),
+            (BOT, body.replace(task.request_id, "0" * 64)),
+        ],
+        start=202,
+    ):
+        gh.comments.append({"id": n, "user": user, "body": content})
+    assert refresh(path, task.request_id, gh=gh)["state"] == "submitted"
+    gh.comments.append({"id": 210, "user": BOT, "body": body})
+    result = refresh(path, task.request_id, gh=gh)
+    assert result["state"] == "reported_failed"
+    assert result["task_url"] == LINK
+    assert result["report"] == body
+    assert result["cost_usd"] is None
+    gh.comments.clear()
+    assert refresh(path, task.request_id, gh=gh) == result
+
+
+def test_parallel_budget_and_duplicate_suppression(tmp_path):
+    path = tmp_path / "runs.db"
+    gh = GitHub()
+
+    def submit(n):
+        try:
+            return dispatch(path, issue(n), gh=gh, max_active=2, max_daily=2)["state"]
+        except ValueError as exc:
+            assert "budget" in str(exc)
+            return "held"
+
+    with ThreadPoolExecutor(4) as pool:
+        outcomes = list(pool.map(submit, [1, 2, 3, 4]))
+    assert outcomes.count("submitted") == len(gh.comments) == 2
+
+    task = issue(5)
+    path = tmp_path / "second.db"
+    gh.comments.clear()
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: dispatch(path, task, gh=gh), range(4)))
+    assert len(gh.comments) == 1
+
+
+def test_rolling_budget_remains_after_terminal_and_rejection_releases_capacity(tmp_path):
+    from agentic_sdlc.onboard import GhCommandError
+
+    path = tmp_path / "runs.db"
+    gh = GitHub()
+
+    def rejected(args, input=None):
+        if input:
+            raise GhCommandError("permission denied", http_status=403)
+        return gh(args)
+
+    first = dispatch(path, issue(1), max_daily=2, gh=rejected)
+    assert first["state"] == "rejected"
+    assert first["github_http_status"] == 403
+    assert dispatch(path, issue(1), gh=gh) == first
+    second = issue(2)
+    dispatch(path, second, max_daily=2, gh=gh)
+    gh.comments.append(
+        {
+            "id": 205,
+            "user": BOT,
+            "body": f"FORGE_RESULT {second.request_id} {SHA} DONE\n[View task →]({LINK})",
+        }
+    )
+    assert refresh(path, second.request_id, gh=gh)["state"] == "reported_done"
+    with pytest.raises(ValueError, match="budget"):
+        dispatch(path, issue(3), max_daily=2, gh=gh)
+
+
+def test_cli_preview_needs_no_credentials_or_journal(tmp_path, capsys):
+    from agentic_sdlc.cli import main
+
+    brief = tmp_path / "brief.txt"
+    brief.write_text(issue().brief)
+    assert (
+        main(
+            [
+                "codex-cloud-dispatch",
+                "--project",
+                "Atul/Market",
+                "--issue",
+                "1",
+                "--head-sha",
+                SHA,
+                "--brief-file",
+                str(brief),
+            ]
+        )
+        == 0
+    )
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["dry_run"] and preview["comment"] == issue().body
+    assert preview["request_id"] == issue().request_id
