@@ -998,3 +998,34 @@ def test_actions_output_cannot_corrupt_another_capture(tmp_path, cloud_saved, al
         actions_handoff(tmp_path, context)
     renew.assert_not_called()
     assert protected.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "corruption", ["patch", "missing-manifest", "source", "oversize", "symlink"]
+)
+def test_resume_rejects_invalid_existing_proposal_before_renewal(
+    tmp_path, cloud_saved, corruption
+):
+    directory, source = cloud_saved
+    if corruption == "patch":
+        (directory / "change.patch").write_bytes(b"corrupt")
+    elif corruption == "missing-manifest":
+        (directory / "manifest.json").unlink()
+    elif corruption == "source":
+        write_manifest(source | {"taskId": "other-task"}, directory / "cloud-source.json")
+    elif corruption == "oversize":
+        (directory / "change.patch").write_bytes(b"x" * 1025)
+    else:
+        target = directory.with_name("original-proposal")
+        directory.rename(target)
+        directory.symlink_to(target, target_is_directory=True)
+    before = {file.name: file.read_bytes() for file in directory.iterdir()}
+    with (
+        patch("agentic_sdlc.subscription_handoff.renew") as renew,
+        patch("agentic_sdlc.subscription_handoff.CloudProposalImporter") as importer,
+        pytest.raises(ArtifactError),
+    ):
+        import_handoff(tmp_path, importer, patch=None)
+    renew.assert_not_called()
+    importer.assert_not_called()
+    assert {file.name: file.read_bytes() for file in directory.iterdir()} == before
