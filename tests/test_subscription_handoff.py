@@ -758,12 +758,12 @@ def test_interrupted_import_recovers_saved_bytes_without_provider_export(tmp_pat
         assert capture.stat().st_ino == before
 
 
-@pytest.mark.parametrize("corruption", ["replace", "symlink", "oversize"])
+@pytest.mark.parametrize("corruption", ["replace", "symlink", "oversize", "missing"])
 def test_interrupted_import_refuses_corrupt_saved_bytes(tmp_path, corruption):
     def interrupted(*args, **kwargs):
         raise OSError("interrupted")
 
-    with patch("agentic_sdlc.subscription_handoff.renew"):
+    with patch("agentic_sdlc.subscription_handoff.renew") as renew:
         directory = reserve(tmp_path)
         bind(tmp_path)
         with pytest.raises(OSError):
@@ -774,14 +774,18 @@ def test_interrupted_import_refuses_corrupt_saved_bytes(tmp_path, corruption):
             target = tmp_path / "target"
             target.write_bytes(b"saved patch")
             capture.symlink_to(target)
+        elif corruption == "missing":
+            capture.unlink()
         else:
             capture.write_bytes(b"x" * (1025 if corruption == "oversize" else 1))
+        renew.reset_mock()
         with (
             patch("agentic_sdlc.subscription_handoff.prepare_cloud_handoff") as importer,
             pytest.raises(ArtifactError, match="saved cloud patch"),
         ):
             import_handoff(tmp_path, importer, patch=None)
         importer.assert_not_called()
+        renew.assert_not_called()
 
 
 def test_actions_resume_recovers_original_capture_and_emits_current_attempt(tmp_path):
