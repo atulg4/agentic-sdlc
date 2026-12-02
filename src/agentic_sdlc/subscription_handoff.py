@@ -467,7 +467,19 @@ def import_cloud_handoff(
         # An unavailable export cannot justify extending the publishing lease.
         # Read only the trusted, bounded capture before renewal; still require
         # the existing live lease before invoking the importer.
-        if not (directory / "proposal").exists():
+        proposal = directory / "proposal"
+        if proposal.exists() or proposal.is_symlink():
+            _validate_cloud_handoff(
+                root,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                repository=repository,
+                issue=issue,
+                base=base,
+                expected_sha256=expected_sha256,
+                max_patch_bytes=max_patch_bytes,
+            )
+        else:
             patch = _read_captured_patch(capture, digest=expected_sha256, limit=max_patch_bytes)
             if patch is None:
                 raise ArtifactError("no saved cloud patch; reconcile the original export")
@@ -504,7 +516,7 @@ def import_cloud_handoff(
     )
 
 
-def prepare_cloud_handoff(
+def _validate_cloud_handoff(
     root: Path,
     *,
     run_id: int,
@@ -514,15 +526,12 @@ def prepare_cloud_handoff(
     base: str,
     expected_sha256: str,
     max_patch_bytes: int,
-    gh: GhRunner,
-    ttl_minutes: int = DEFAULT_TTL_MINUTES,
 ) -> Handoff:
     """Bridge the saved cloud import to the same-run verifier inputs.
 
     The caller supplies the original trusted capture digest and policy cap.
     The digest must also match the independently persisted export record.
-    This read-only provenance check cannot establish provider authentication;
-    only the existing handoff renews the lease, after validating the files.
+    This read-only check cannot establish provider authentication or renew a lease.
     """
     task_id = recover_cloud_task(root, run_id=run_id, repository=repository, issue=issue, base=base)
     digest = recover_cloud_export_digest(
@@ -559,7 +568,7 @@ def prepare_cloud_handoff(
         }
     ):
         raise ArtifactError("saved cloud source does not match the original task and digest")
-    return prepare_handoff(
+    return _validate_handoff(
         root,
         run_id=run_id,
         run_attempt=run_attempt,
@@ -568,12 +577,10 @@ def prepare_cloud_handoff(
         base=base,
         expected_sha256=expected_sha256,
         max_patch_bytes=max_patch_bytes,
-        gh=gh,
-        ttl_minutes=ttl_minutes,
     )
 
 
-def prepare_handoff(
+def prepare_cloud_handoff(
     root: Path,
     *,
     run_id: int,
@@ -586,7 +593,33 @@ def prepare_handoff(
     gh: GhRunner,
     ttl_minutes: int = DEFAULT_TTL_MINUTES,
 ) -> Handoff:
-    """Return only verified upload inputs after renewing the existing publishing lease.
+    """Validate the original cloud proposal and renew its existing publishing lease."""
+    handoff = _validate_cloud_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+    )
+    renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)
+    return handoff
+
+
+def _validate_handoff(
+    root: Path,
+    *,
+    run_id: int,
+    run_attempt: int,
+    repository: str,
+    issue: int,
+    base: str,
+    expected_sha256: str,
+    max_patch_bytes: int,
+) -> Handoff:
+    """Return verified upload inputs without changing the publishing lease.
 
     The caller must derive run identity and base from trusted Actions context, reserve
     proposal_run_dir before invoking the worker, configure the existing lease trust,
@@ -629,12 +662,39 @@ def prepare_handoff(
         raise ArtifactError("saved proposal is empty or exceeds the policy patch byte limit")
     if verified["patchSha256"] != expected_sha256:
         raise ArtifactError("saved proposal does not match the original capture digest")
-    renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)
     return Handoff(
         artifact_name=f"subscription-proposal-{issue}-{run_id}-{run_attempt}",
         patch_sha256=verified["patchSha256"],
         files=(patch, manifest),
     )
+
+
+def prepare_handoff(
+    root: Path,
+    *,
+    run_id: int,
+    run_attempt: int,
+    repository: str,
+    issue: int,
+    base: str,
+    expected_sha256: str,
+    max_patch_bytes: int,
+    gh: GhRunner,
+    ttl_minutes: int = DEFAULT_TTL_MINUTES,
+) -> Handoff:
+    """Return verified upload inputs after renewing the existing publishing lease."""
+    handoff = _validate_handoff(
+        root,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        repository=repository,
+        issue=issue,
+        base=base,
+        expected_sha256=expected_sha256,
+        max_patch_bytes=max_patch_bytes,
+    )
+    renew(repository, issue, session=f"run-{run_id}", ttl_minutes=ttl_minutes, gh=gh)
+    return handoff
 
 
 def _actions_handoff_context(
