@@ -8,11 +8,20 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 from .artifact import ArtifactError, create_manifest, verify_manifest, write_manifest
+from .codex_cloud_provider import CodexCloudProvider, Job, ProviderError
 from .codex_subscription import run_subscription
 from .executors import ExecutorProfile
+from .subscription_handoff import (
+    CloudProposalImporter,
+    Handoff,
+    capture_cloud_actions_handoff,
+    proposal_run_dir,
+    resume_cloud_actions_handoff,
+)
 from .trusted_git import strict_trusted_git
 
 
@@ -181,3 +190,46 @@ def deliver_subscription(
         return {"status": "awaiting-verification", "manifest": manifest}
     finally:
         os.close(fd)
+
+
+async def deliver_cloud_subscription(
+    provider: CodexCloudProvider,
+    job: Job,
+    *,
+    environ: Mapping[str, str],
+    importer: CloudProposalImporter,
+) -> tuple[str, str, Handoff | None]:
+    """Run one coordinator tick. A returned handoff is ready for isolated verification."""
+    if (
+        environ.get("GITHUB_ACTIONS") != "true"
+        or environ.get("GITHUB_REPOSITORY") != job.repository
+        or environ.get("GITHUB_RUN_ID") != str(job.run_id)
+    ):
+        raise ProviderError("capture belongs to a different coordinator run")
+    task = await provider.submit_or_resume(job)
+    directory = proposal_run_dir(provider.root, run_id=job.run_id, issue=job.issue)
+    params = dict(
+        issue=job.issue,
+        base=job.base,
+        max_patch_bytes=provider.max_patch_bytes,
+        gh=provider.gh,
+        environ=environ,
+        importer=importer,
+    )
+    record = directory / "cloud-export.json"
+    if record.exists() or record.is_symlink():
+        provider.authorize(job, "export")
+        handoff = resume_cloud_actions_handoff(provider.root, **params)
+    else:
+        status = await provider.status(job)
+        if status != "ready":
+            return task, status, None
+        result = await provider.export(job)
+        handoff = capture_cloud_actions_handoff(
+            provider.root,
+            task_id=result.task_id,
+            patch=result.patch,
+            expected_sha256=result.sha256,
+            **params,
+        )
+    return task, "awaiting-verification", handoff
