@@ -109,7 +109,7 @@ def _set_trigger(db, request_id, comment_id):
 
 def dispatch(path: Path, task: CloudIssue, *, max_active=1, max_daily=5, gh: GhRunner = run_gh):
     """Reserve before POST. A missing response holds its slot until refresh finds the comment."""
-    if min(max_active, max_daily) < 1:
+    if any(type(limit) is not int or limit < 1 for limit in (max_active, max_daily)):
         raise ValueError("budgets must be positive")
     endpoint = f"repos/{task.repository}/issues/{task.number}"
     with _journal(path, create=True) as db:
@@ -204,21 +204,24 @@ def refresh(path: Path, request_id: str, *, gh: GhRunner = run_gh):
             if _identity(comment["id"]) <= record["trigger_id"]:
                 continue
             body = comment.get("body") or ""
-            outcomes = [
-                line.strip()[len(prefix) :]
-                for line in body.splitlines()
-                if line.strip().startswith(prefix)
-            ]
-            urls = TASK_LINK.findall(body)
-            if outcomes not in (["DONE"], ["FAILED"]) or len(set(urls)) != 1:
+            # The worker header is the first plain line and the connector appends the link.
+            # Report excerpts may quote another worker. Ambiguous evidence holds the slot.
+            lines = body.strip("\r\n").splitlines()
+            if not lines or body.count("FORGE_RESULT ") != 1:
+                continue
+            header = lines[0]
+            if header not in {prefix + "DONE", prefix + "FAILED"}:
+                continue
+            link = TASK_LINK.fullmatch(lines[-1].strip())
+            if link is None:
                 continue
             receipt = {
                 "report": body,
-                "task_url": urls[0],
+                "task_url": link[1],
                 "receipt_url": f"https://github.com/{task.repository}/issues/{task.number}"
                 f"#issuecomment-{comment['id']}",
             }
-            state = "reported_done" if outcomes == ["DONE"] else "reported_failed"
+            state = "reported_done" if header == prefix + "DONE" else "reported_failed"
             db.execute(
                 "UPDATE codex_issue_runs SET state=?, receipt=? WHERE id=?",
                 (state, json.dumps(receipt), request_id),
