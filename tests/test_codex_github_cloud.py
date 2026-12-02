@@ -135,7 +135,12 @@ def test_rolling_budget_remains_after_terminal_and_rejection_releases_capacity(t
             "body": f"FORGE_RESULT {second.request_id} {SHA} DONE\n[View task →]({LINK})",
         }
     )
-    assert refresh(path, second.request_id, gh=gh)["state"] == "reported_done"
+    assert (
+        refresh(path, second.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=LINK)[
+            "state"
+        ]
+        == "confirmed_done"
+    )
     with pytest.raises(ValueError, match="budget"):
         dispatch(path, issue(3), max_daily=2, gh=gh)
 
@@ -164,3 +169,56 @@ def test_cli_preview_needs_no_credentials_or_journal(tmp_path, capsys):
     preview = json.loads(capsys.readouterr().out)
     assert preview["dry_run"] and preview["comment"] == issue().body
     assert preview["request_id"] == issue().request_id
+
+
+def test_worker_echo_cannot_release_capacity_and_wrong_task_can_be_reconciled(tmp_path):
+    path = tmp_path / "runs.db"
+    gh = GitHub()
+    task = issue()
+    dispatch(path, task, gh=gh)
+    line = f"FORGE_RESULT {task.request_id} {SHA} DONE"
+    other_link = LINK.replace("c" * 32, "b" * 32)
+    gh.comments.append(
+        {"id": 212, "user": BOT, "body": f"{line}\nother job\n[View task →]({other_link})"}
+    )
+    assert refresh(path, task.request_id, gh=gh)["state"] == "reported_done"
+    with pytest.raises(ValueError, match="budget"):
+        dispatch(path, issue(2), gh=gh)
+    gh.comments.append({"id": 213, "user": BOT, "body": f"{line}\nthis job\n[View task →]({LINK})"})
+    verified = refresh(
+        path, task.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=LINK
+    )
+    assert verified["state"] == "confirmed_done"
+    assert verified["receipt_url"].endswith("213")
+    assert dispatch(path, issue(2), gh=gh)["state"] == "submitted"
+    with pytest.raises(ValueError, match="different"):
+        refresh(
+            path, task.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=other_link
+        )
+
+
+def test_confirmation_requires_independent_pair_and_unique_provider_task(tmp_path):
+    path = tmp_path / "runs.db"
+    gh = GitHub()
+    tasks = [issue(1), issue(2)]
+    for i, task in enumerate(tasks):
+        dispatch(path, task, gh=gh, max_active=2)
+        gh.comments.append(
+            {
+                "id": 220 + i,
+                "user": BOT,
+                "body": f"FORGE_RESULT {task.request_id} {SHA} DONE\n[View task →]({LINK})",
+            }
+        )
+    with pytest.raises(ValueError, match="together"):
+        refresh(path, tasks[0].request_id, gh=gh, confirmed_task_url=LINK)
+    with pytest.raises(ValueError, match="trigger"):
+        refresh(path, tasks[0].request_id, gh=gh, confirmed_task_url=LINK, confirmed_trigger_id=123)
+    assert (
+        refresh(
+            path, tasks[0].request_id, gh=gh, confirmed_task_url=LINK, confirmed_trigger_id=201
+        )["state"]
+        == "confirmed_done"
+    )
+    with pytest.raises(ValueError, match="already bound"):
+        refresh(path, tasks[1].request_id, gh=gh, confirmed_task_url=LINK, confirmed_trigger_id=201)

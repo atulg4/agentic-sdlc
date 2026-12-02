@@ -17,7 +17,7 @@ from .onboard import GhCommandError, OnboardError, run_gh
 BOT_ID = 199175422
 BOT_LOGIN = "chatgpt-codex-connector[bot]"
 TASK_LINK = re.compile(r"\[View task\s*(?:→)?\]\((https://chatgpt\.com/s/cd_[0-9a-f]{32})\)")
-TERMINAL = {"reported_done", "reported_failed", "rejected"}
+TERMINAL = {"confirmed_done", "confirmed_failed", "rejected"}
 
 
 @dataclass(frozen=True)
@@ -132,7 +132,8 @@ def dispatch(path: Path, task: CloudIssue, *, max_active=1, max_daily=5, gh: GhR
         if db.execute("SELECT 1 FROM codex_issue_runs WHERE id=?", (task.request_id,)).fetchone():
             return _record(db, task.request_id)
         active, daily = db.execute(
-            "SELECT count(CASE WHEN state IN ('reserved','submitted') THEN 1 END), "
+            "SELECT count(CASE WHEN state NOT IN "
+            "('confirmed_done','confirmed_failed','rejected') THEN 1 END), "
             "count(CASE WHEN created>=? THEN 1 END) FROM codex_issue_runs",
             (time.time() - 86400,),
         ).fetchone()
@@ -171,18 +172,42 @@ def dispatch(path: Path, task: CloudIssue, *, max_active=1, max_daily=5, gh: GhR
         return _record(db, task.request_id)
 
 
-def refresh(path: Path, request_id: str, *, gh: GhRunner = run_gh):
-    """Return the durable provider report. A report does not authorize publication."""
+def _cached_status(record, confirmed_trigger_id, confirmed_task_url):
+    if record["state"] in TERMINAL:
+        if confirmed_task_url and (
+            record.get("task_url") != confirmed_task_url
+            or record["trigger_id"] != confirmed_trigger_id
+        ):
+            raise ValueError("request already closed with a different provider binding")
+        return True
+    return confirmed_task_url is None and record["state"].startswith("reported_")
+
+
+def refresh(
+    path: Path,
+    request_id: str,
+    *,
+    gh: GhRunner = run_gh,
+    confirmed_trigger_id: int | None = None,
+    confirmed_task_url: str | None = None,
+):
+    """Only an independent caller-supplied trigger/task binding may release a worker slot."""
+    if (confirmed_task_url is None) != (confirmed_trigger_id is None):
+        raise ValueError("supply the independently confirmed trigger ID and task URL together")
+    if confirmed_task_url is not None:
+        _identity(confirmed_trigger_id)
+        if not re.fullmatch(r"https://chatgpt\.com/s/cd_[0-9a-f]{32}", confirmed_task_url):
+            raise ValueError("invalid confirmed Codex task URL")
     with _journal(path) as db:
         record = _record(db, request_id)
-    if record["state"] in TERMINAL:
+    if _cached_status(record, confirmed_trigger_id, confirmed_task_url):
         return record
     task = CloudIssue(**record["task"])
     comments = _comments(task.repository, task.number, gh)
     with _journal(path) as db:
         db.execute("BEGIN IMMEDIATE")
         record = _record(db, request_id)
-        if record["state"] in TERMINAL:
+        if _cached_status(record, confirmed_trigger_id, confirmed_task_url):
             return record
         if record["trigger_id"] is None:
             matches = [
@@ -191,11 +216,15 @@ def refresh(path: Path, request_id: str, *, gh: GhRunner = run_gh):
                 if c.get("user", {}).get("id") == record["actor"] and c.get("body") == task.body
             ]
             if not matches:
+                if confirmed_task_url:
+                    raise ValueError("dispatch trigger could not be recovered")
                 return record
             if len(matches) != 1:
                 raise ValueError("multiple matching dispatch comments require reconciliation")
             _set_trigger(db, request_id, matches[0]["id"])
             record = _record(db, request_id)
+        if confirmed_task_url and confirmed_trigger_id != record["trigger_id"]:
+            raise ValueError("confirmed trigger does not match the dispatched comment")
         prefix = f"FORGE_RESULT {request_id} {task.head_sha} "
         for comment in comments:
             user = comment.get("user") or {}
@@ -213,7 +242,7 @@ def refresh(path: Path, request_id: str, *, gh: GhRunner = run_gh):
             if header not in {prefix + "DONE", prefix + "FAILED"}:
                 continue
             link = TASK_LINK.fullmatch(lines[-1].strip())
-            if link is None:
+            if link is None or (confirmed_task_url and link[1] != confirmed_task_url):
                 continue
             receipt = {
                 "report": body,
@@ -221,19 +250,41 @@ def refresh(path: Path, request_id: str, *, gh: GhRunner = run_gh):
                 "receipt_url": f"https://github.com/{task.repository}/issues/{task.number}"
                 f"#issuecomment-{comment['id']}",
             }
-            state = "reported_done" if header == prefix + "DONE" else "reported_failed"
+            status_prefix = "reported"
+            if confirmed_task_url:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS codex_task_bindings "
+                    "(url TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE)"
+                )
+                try:
+                    db.execute(
+                        "INSERT INTO codex_task_bindings VALUES (?, ?)",
+                        (confirmed_task_url, request_id),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError("provider task is already bound to another request") from exc
+                status_prefix = "confirmed"
+            outcome = "done" if header == prefix + "DONE" else "failed"
+            state = f"{status_prefix}_{outcome}"
             db.execute(
                 "UPDATE codex_issue_runs SET state=?, receipt=? WHERE id=?",
                 (state, json.dumps(receipt), request_id),
             )
-            break
-        return _record(db, request_id)
+            return _record(db, request_id)
+        if confirmed_task_url:
+            raise ValueError("the confirmed task has no matching provider receipt on this issue")
+        return record
 
 
 def command(args):
     try:
         if args.command == "codex-cloud-status":
-            result = refresh(args.journal, args.request_id)
+            result = refresh(
+                args.journal,
+                args.request_id,
+                confirmed_trigger_id=args.confirmed_trigger_id,
+                confirmed_task_url=args.confirmed_task_url,
+            )
         else:
             task = CloudIssue(args.project, args.issue, args.head_sha, args.brief_file.read_text())
             if not args.execute:
@@ -247,7 +298,7 @@ def command(args):
     except sqlite3.Error as exc:
         raise ValueError("could not read or commit the Codex issue journal") from exc
     print(json.dumps(result, sort_keys=True))
-    if result.get("state") in {"rejected", "reported_failed"}:
+    if result.get("state") in {"rejected", "confirmed_failed"}:
         return 4
     if args.command == "codex-cloud-status" and result["state"] not in TERMINAL:
         return 3
@@ -268,4 +319,10 @@ def add_commands(commands):
     status = commands.add_parser("codex-cloud-status", help="collect a correlated Codex report")
     status.add_argument("--journal", required=True, type=Path)
     status.add_argument("--request-id", required=True)
+    status.add_argument(
+        "--confirmed-trigger-id",
+        type=int,
+        help="dispatch comment ID independently bound to the original provider task",
+    )
+    status.add_argument("--confirmed-task-url", help="independently verified original task URL")
     status.set_defaults(handler=command)

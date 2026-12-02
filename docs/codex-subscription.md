@@ -178,9 +178,17 @@ GitHub user. It does not resend. A known GitHub rejection releases the active sl
 remains in the rolling dispatch budget. Investigate unresolved reservations on the issue
 before attempting a different request.
 
-A correlated terminal reply from the Codex connector records the worker's report, GitHub
-receipt and Codex task URL. Status exits 3 while waiting, 4 for a rejection or reported
-failure, and 0 for a reported success. If the provider omits the correlation line or its
+A matching Codex reply records the report, issue comment and task link in a `reported_done`
+or `reported_failed` state. **Both retain their active slot.** GitHub issue replies do not
+identify the launching comment. Another worker can echo a public request marker. Verify the
+original input in the provider session or use a trusted provider association that establishes
+the exact trigger comment and task URL. An echoed marker, task link in the reply, matching
+test output, or reaction alone cannot establish this binding. If the original input is
+unavailable, keep the request pending. After independent verification, pass the observed
+`--confirmed-trigger-id ID --confirmed-task-url URL` together to the status command. It
+matches that specific receipt and binds the provider task to only one request. Status exits
+3 while waiting for a report or independent confirmation, 4 for a rejection or confirmed
+failure, and 0 for a confirmed success. If the provider omits the correlation line or its
 task link, inspect the issue manually. Treat the report and any proposed patch as untrusted
 input to independent verification. Publication, review and merge use their existing gates.
 
