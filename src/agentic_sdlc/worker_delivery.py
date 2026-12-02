@@ -61,6 +61,18 @@ def _git(
     return result.stdout or b""
 
 
+def _sync(path: Path) -> None:
+    """Flush trusted operator metadata before acknowledging durable delivery."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ArtifactError("could not durably sync worker proposal state") from exc
+
+
 def _capture(directory: Path, checkout: Path, base: str, output: Path) -> None:
     options = [f"--git-dir={directory / 'objects.git'}", f"--work-tree={checkout}"]
     # Every attempt gets an independent index.  A killed Git child may leave its .lock, but that
@@ -91,9 +103,14 @@ def deliver_subscription(
     codex_path: str = "codex",
 ) -> dict:
     """Capture a proposal. The trusted caller owns the lease, verification and publication."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or issue < 1:
+    if (
+        not isinstance(repository, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+        or type(issue) is not int
+        or issue < 1
+    ):
         raise ArtifactError("delivery requires a repository and positive issue number")
-    if not re.fullmatch(r"[0-9a-f]{40}", base):
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ArtifactError("delivery requires the exact base commit")
     directory = run_dir.resolve()
     checkout = worktree.resolve()
@@ -120,6 +137,10 @@ def deliver_subscription(
                 {**identity, "checkout": str(checkout), "inode": [stat.st_dev, stat.st_ino]},
                 request,
             )
+            # Persist the attempt reservation before starting a worker.
+            _sync(request)
+            _sync(directory)
+            _sync(directory.parent)
             _git(directory, ["init", "--bare", "--template=", "objects.git"])
             _git(directory, ["--git-dir=objects.git", "fetch", "--depth=1", str(checkout), base])
             with tempfile.TemporaryDirectory(dir=directory) as stage:
@@ -137,13 +158,24 @@ def deliver_subscription(
                 codex_path=codex_path,
             )
         else:
-            stored = json.loads(request.read_text())
-            if any(stored.get(key) != value for key, value in identity.items()):
+            try:
+                stored = json.loads(request.read_text())
+            except (OSError, ValueError) as error:
+                raise ArtifactError("saved delivery request is unreadable") from error
+            if (
+                not isinstance(stored, dict)
+                or type(stored.get("requestNumber")) is not int
+                or any(stored.get(key) != value for key, value in identity.items())
+            ):
                 raise ArtifactError("saved delivery belongs to a different request or base")
             turn = json.loads((directory / "turn" / "status.json").read_text())
         if turn.get("status") != "completed":
             status = turn.get("status")
             raise ArtifactError(f"worker status is {status!r}; reconcile this attempt")
+        # Resume needs both the request and the completed turn metadata, not just the diff.
+        _sync(request)
+        _sync(directory / "turn" / "status.json")
+        _sync(directory / "turn")
         if not artifact.exists():
             stored = json.loads(request.read_text())
             stat = checkout.stat()
@@ -168,6 +200,9 @@ def deliver_subscription(
                     index=verification_index,
                 )
                 write_manifest(manifest, Path(stage) / "manifest.json")
+                _sync(patch)
+                _sync(Path(stage) / "manifest.json")
+                _sync(Path(stage))
                 Path(stage).rename(artifact)
         manifest = verify_manifest(
             artifact / "change.patch",
@@ -178,6 +213,12 @@ def deliver_subscription(
         )
         if manifest["patchBytes"] < 1:
             raise ArtifactError("saved proposal is empty")
+        # A retry also repairs an interrupted durability barrier after the atomic rename.
+        _sync(artifact / "change.patch")
+        _sync(artifact / "manifest.json")
+        _sync(artifact)
+        _sync(directory)
+        _sync(directory.parent)
         return {"status": "awaiting-verification", "manifest": manifest}
     finally:
         os.close(fd)
