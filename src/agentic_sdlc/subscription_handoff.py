@@ -457,12 +457,20 @@ def import_cloud_handoff(
             gh=gh,
             ttl_minutes=ttl_minutes,
         )
+        _save_captured_patch(capture, patch, digest=expected_sha256, limit=max_patch_bytes)
     else:
         digest = recover_cloud_export_digest(
             root, run_id=run_id, repository=repository, issue=issue, base=base
         )
         if digest != expected_sha256:
             raise ArtifactError("import digest differs from the original cloud export")
+        # An unavailable export cannot justify extending the publishing lease.
+        # Read only the trusted, bounded capture before renewal; still require
+        # the existing live lease before invoking the importer.
+        if not (directory / "proposal").exists():
+            patch = _read_captured_patch(capture, digest=expected_sha256, limit=max_patch_bytes)
+            if patch is None:
+                raise ArtifactError("no saved cloud patch; reconcile the original export")
         reserve_cloud_capture(
             root,
             run_id=run_id,
@@ -472,12 +480,6 @@ def import_cloud_handoff(
             resume=True,
             ttl_minutes=ttl_minutes,
         )
-    if patch is not None:
-        _save_captured_patch(capture, patch, digest=expected_sha256, limit=max_patch_bytes)
-    elif not (directory / "proposal").exists():
-        patch = _read_captured_patch(capture, digest=expected_sha256, limit=max_patch_bytes)
-        if patch is None:
-            raise ArtifactError("no saved cloud patch; reconcile the original export")
     importer(
         directory,
         task_id=original,
