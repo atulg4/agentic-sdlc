@@ -210,6 +210,33 @@ class WorkerDeliveryTests(unittest.TestCase):
             self.deliver()
         self.assertFalse((self.checkout / "payload").exists())
 
+    def test_noninteger_issue_rejected_before_worker_dispatch(self):
+        for invalid in (True, 8.0, "8", 0):
+            with self.subTest(issue=invalid):
+                with (
+                    patch("agentic_sdlc.worker_delivery.run_subscription") as worker,
+                    self.assertRaises(ArtifactError),
+                ):
+                    self.deliver(issue=invalid)
+                worker.assert_not_called()
+                self.assertFalse(self.run_dir.exists())
+
+    def test_resume_rejects_noncanonical_saved_request_identity(self):
+        self.deliver(issue=1)
+        request = self.run_dir / "request.json"
+        original = json.loads(request.read_text())
+        for invalid in ({**original, "requestNumber": True}, {**original, "requestNumber": 1.0}, []):
+            with self.subTest(saved=invalid):
+                content = json.dumps(invalid)
+                request.write_text(content)
+                with (
+                    patch("agentic_sdlc.worker_delivery.run_subscription") as worker,
+                    self.assertRaisesRegex(ArtifactError, "saved delivery"),
+                ):
+                    self.deliver(issue=1, resume=True)
+                worker.assert_not_called()
+                self.assertEqual(request.read_text(), content)
+
     def test_wrong_base_before_dispatch(self):
         with self.assertRaisesRegex(ArtifactError, "authorized base"):
             self.deliver(base="0" * 40)
