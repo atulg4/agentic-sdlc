@@ -17,7 +17,11 @@ from agentic_sdlc.codex_cloud_provider import (
     Reconcile,
 )
 from agentic_sdlc.executors import RouteDecision, RouteStatus
-from agentic_sdlc.subscription_handoff import bind_cloud_task, reserve_cloud_capture
+from agentic_sdlc.subscription_handoff import (
+    bind_cloud_export_digest,
+    bind_cloud_task,
+    reserve_cloud_capture,
+)
 from agentic_sdlc.worker_delivery import deliver_cloud_subscription
 
 
@@ -145,6 +149,42 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             resume.assert_not_called()
         self.cli.run.assert_not_called()
         self.renew.assert_not_called()
+
+    async def test_recover_digest_only_interruption_from_original_task(self):
+        exported = b"diff --git a/test b/test\n"
+        digest = hashlib.sha256(exported).hexdigest()
+        self.cli.run.side_effect = [self.login, self.listed, self.receipt]
+        task = await self.provider.submit_or_resume(self.job)
+        bind_cloud_export_digest(
+            self.root,
+            **self.job.identity(),
+            task_id=task,
+            expected_sha256=digest,
+            gh=self.provider.gh,
+        )
+        self.renew.reset_mock()
+        for returned in (exported + b"changed", exported):
+            self.cli.run.reset_mock(side_effect=True)
+            self.cli.run.return_value = (returned, b"")
+            with patch("agentic_sdlc.worker_delivery.capture_cloud_actions_handoff") as capture:
+                if returned != exported:
+                    with self.assertRaisesRegex(ProviderError, "original export digest"):
+                        await deliver_cloud_subscription(
+                            self.provider, self.job, environ=self.actions_env, importer=Mock()
+                        )
+                    capture.assert_not_called()
+                    self.renew.assert_not_called()
+                else:
+                    result = await deliver_cloud_subscription(
+                        self.provider, self.job, environ=self.actions_env, importer=Mock()
+                    )
+                    self.assertEqual(result, (task, "awaiting-verification", capture.return_value))
+                    self.assertEqual(capture.call_args.kwargs["patch"], exported)
+                    self.assertEqual(capture.call_args.kwargs["expected_sha256"], digest)
+                    self.assertEqual(capture.call_args.kwargs["task_id"], task)
+                self.cli.run.assert_awaited_once_with(
+                    "cloud", "diff", task, "--attempt", "1", limit=4096
+                )
 
     async def test_approval_denied(self):
         self.auth.side_effect = PermissionError()
