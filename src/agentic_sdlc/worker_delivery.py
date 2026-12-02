@@ -21,6 +21,7 @@ from .subscription_handoff import (
     _actions_handoff_context,
     capture_cloud_actions_handoff,
     proposal_run_dir,
+    recover_cloud_export_digest,
     resume_cloud_actions_handoff,
 )
 from .trusted_git import strict_trusted_git
@@ -222,7 +223,26 @@ async def deliver_cloud_subscription(
     record = directory / "cloud-export.json"
     if record.exists() or record.is_symlink():
         provider.authorize(job, "export")
-        handoff = resume_cloud_actions_handoff(provider.root, **params)
+        # The digest is committed before the patch. A crash in that interval
+        # leaves no local bytes, but the original provider task can be read
+        # again. Never replace an existing (even invalid) saved artifact.
+        if all(
+            not path.exists() and not path.is_symlink()
+            for path in (directory / "cloud-export.patch", directory / "proposal")
+        ):
+            digest = recover_cloud_export_digest(provider.root, **job.identity())
+            result = await provider.export(job)
+            if result.task_id != task or result.sha256 != digest:
+                raise ProviderError("recovered task does not match the original export digest")
+            handoff = capture_cloud_actions_handoff(
+                provider.root,
+                task_id=task,
+                patch=result.patch,
+                expected_sha256=digest,
+                **params,
+            )
+        else:
+            handoff = resume_cloud_actions_handoff(provider.root, **params)
     else:
         status = await provider.status(job)
         if status != "ready":
