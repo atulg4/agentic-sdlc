@@ -31,7 +31,10 @@ provider = CodexCloudProvider(
 )
 job = Job(repository, issue_number, original_run_id, base_sha, branch, approved_prompt)
 task_id, state, handoff = await deliver_cloud_subscription(
-    provider, job, environ=trusted_actions_environment, importer=import_cloud_proposal,
+    provider,
+    job,
+    environ=trusted_actions_environment,
+    importer=import_cloud_proposal,
 )
 ```
 
