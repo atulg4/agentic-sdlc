@@ -157,9 +157,9 @@ class CodexCloudProvider:
         self.authorize(job, "read")
         identity = job.identity()
         directory = proposal_run_dir(self.root, run_id=job.run_id, issue=job.issue)
-        if directory.exists():
-            # Missing or corrupt task record raises. Never fall through to submit.
-            return recover_cloud_task(self.root, **identity)
+        if directory.exists() or directory.is_symlink():
+            # Reject invalid provider identity before either export or handoff recovery.
+            return self._recover_task(job)
         env = self.environments[job.repository]
         if (
             not env
@@ -231,6 +231,9 @@ class CodexCloudProvider:
 
     def _bound_task(self, job: Job, action: str) -> str:
         self.authorize(job, action)
+        return self._recover_task(job)
+
+    def _recover_task(self, job: Job) -> str:
         task = recover_cloud_task(self.root, **job.identity())
         if not re.fullmatch(r"task_[A-Za-z0-9_-]+", task):
             raise ProviderError("invalid Codex Cloud task ID")
