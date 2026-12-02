@@ -8,11 +8,22 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 from .artifact import ArtifactError, create_manifest, verify_manifest, write_manifest
+from .codex_cloud_provider import CodexCloudProvider, Job, ProviderError
 from .codex_subscription import run_subscription
 from .executors import ExecutorProfile
+from .subscription_handoff import (
+    CloudProposalImporter,
+    Handoff,
+    _actions_handoff_context,
+    capture_cloud_actions_handoff,
+    proposal_run_dir,
+    recover_cloud_export_digest,
+    resume_cloud_actions_handoff,
+)
 from .trusted_git import strict_trusted_git
 
 
@@ -181,3 +192,67 @@ def deliver_subscription(
         return {"status": "awaiting-verification", "manifest": manifest}
     finally:
         os.close(fd)
+
+
+async def deliver_cloud_subscription(
+    provider: CodexCloudProvider,
+    job: Job,
+    *,
+    environ: Mapping[str, str],
+    importer: CloudProposalImporter,
+) -> tuple[str, str, Handoff | None]:
+    """Run one coordinator tick. A returned handoff is ready for isolated verification."""
+    if (
+        environ.get("GITHUB_ACTIONS") != "true"
+        or environ.get("GITHUB_REPOSITORY") != job.repository
+        or environ.get("GITHUB_RUN_ID") != str(job.run_id)
+    ):
+        raise ProviderError("capture belongs to a different coordinator run")
+    # Refuse an unusable same-run publication context before consuming worker capacity.
+    _actions_handoff_context(provider.root, issue=job.issue, environ=environ)
+    task = await provider.submit_or_resume(job)
+    directory = proposal_run_dir(provider.root, run_id=job.run_id, issue=job.issue)
+    params = dict(
+        issue=job.issue,
+        base=job.base,
+        max_patch_bytes=provider.max_patch_bytes,
+        gh=provider.gh,
+        environ=environ,
+        importer=importer,
+    )
+    record = directory / "cloud-export.json"
+    if record.exists() or record.is_symlink():
+        provider.authorize(job, "export")
+        # The digest is committed before the patch. A crash in that interval
+        # leaves no local bytes, but the original provider task can be read
+        # again. Never replace an existing (even invalid) saved artifact.
+        if all(
+            not path.exists() and not path.is_symlink()
+            for path in (directory / "cloud-export.patch", directory / "proposal")
+        ):
+            digest = recover_cloud_export_digest(provider.root, **job.identity())
+            result = await provider.export(job)
+            if result.task_id != task or result.sha256 != digest:
+                raise ProviderError("recovered task does not match the original export digest")
+            handoff = capture_cloud_actions_handoff(
+                provider.root,
+                task_id=task,
+                patch=result.patch,
+                expected_sha256=digest,
+                **params,
+            )
+        else:
+            handoff = resume_cloud_actions_handoff(provider.root, **params)
+    else:
+        status = await provider.status(job)
+        if status != "ready":
+            return task, status, None
+        result = await provider.export(job)
+        handoff = capture_cloud_actions_handoff(
+            provider.root,
+            task_id=result.task_id,
+            patch=result.patch,
+            expected_sha256=result.sha256,
+            **params,
+        )
+    return task, "awaiting-verification", handoff
