@@ -225,7 +225,12 @@ class WorkerDeliveryTests(unittest.TestCase):
         self.deliver(issue=1)
         request = self.run_dir / "request.json"
         original = json.loads(request.read_text())
-        for invalid in ({**original, "requestNumber": True}, {**original, "requestNumber": 1.0}, []):
+        invalid_records = (
+            {**original, "requestNumber": True},
+            {**original, "requestNumber": 1.0},
+            [],
+        )
+        for invalid in invalid_records:
             with self.subTest(saved=invalid):
                 content = json.dumps(invalid)
                 request.write_text(content)
