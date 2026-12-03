@@ -111,6 +111,53 @@ def test_parallel_budget_and_duplicate_suppression(tmp_path):
     assert len(gh.comments) == 1
 
 
+def test_revised_briefs_cannot_dispatch_concurrently_for_one_issue(tmp_path):
+    path = tmp_path / "runs.db"
+    gh = GitHub()
+    tasks = [
+        issue(),
+        CloudIssue("ATUL/Market", 1, SHA, "Revised approved brief."),
+    ]
+
+    def submit(task):
+        try:
+            return dispatch(path, task, gh=gh, max_active=2)
+        except ValueError as exc:
+            assert "outstanding request" in str(exc)
+            return None
+
+    # The real issue lease is enforced by the caller. Within this journal, even
+    # changed request IDs must not use two slots for the same issue.
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(submit, tasks))
+    records = [record for record in results if record is not None]
+    assert len(records) == len(gh.comments) == 1
+    record = records[0]
+    original = next(task for task in tasks if task.request_id == record["id"])
+    revised = next(task for task in tasks if task != original)
+    assert dispatch(path, original, gh=gh, max_active=2) == record
+
+    gh.comments.append(
+        {
+            "id": 205,
+            "user": BOT,
+            "body": f"FORGE_RESULT {original.request_id} {original.head_sha} DONE\n"
+            f"[View task →]({LINK})",
+        }
+    )
+    assert refresh(path, original.request_id, gh=gh)["state"] == "reported_done"
+    with pytest.raises(ValueError, match="outstanding request"):
+        dispatch(path, revised, gh=gh, max_active=2)
+
+    assert (
+        refresh(path, original.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=LINK)[
+            "state"
+        ]
+        == "confirmed_done"
+    )
+    assert dispatch(path, revised, gh=gh, max_active=2)["state"] == "submitted"
+
+
 def test_rolling_budget_remains_after_terminal_and_rejection_releases_capacity(tmp_path):
     from agentic_sdlc.onboard import GhCommandError
 

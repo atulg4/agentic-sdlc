@@ -139,6 +139,15 @@ def dispatch(path: Path, task: CloudIssue, *, max_active=1, max_daily=5, gh: GhR
         ).fetchone()
         if active >= max_active or daily >= max_daily:
             raise ValueError("Codex dispatch budget reached")
+        # A revised brief or base changes the request ID, not the issue write scope.
+        # The shared journal is a second guard; the caller still owns the real issue lease.
+        for row in db.execute(
+            "SELECT task FROM codex_issue_runs WHERE state NOT IN "
+            "('confirmed_done','confirmed_failed','rejected')"
+        ):
+            pending = json.loads(row["task"])
+            if (pending["repository"], pending["number"]) == (task.repository, task.number):
+                raise ValueError("Codex issue already has an outstanding request")
         db.execute(
             "INSERT INTO codex_issue_runs(id,created,state,actor,task) VALUES(?,?,'reserved',?,?)",
             (task.request_id, time.time(), actor, json.dumps(asdict(task))),

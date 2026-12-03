@@ -162,7 +162,10 @@ sdlcctl codex-cloud-dispatch --project OWNER/REPO --issue NUMBER \
 Add `--execute --journal /persistent/forge/cloud.sqlite` to submit. Pass
 `--max-active 2 --max-daily 5` to allow two outstanding workers and five submissions per
 rolling 24 hours. Defaults are one and five. Use one persistent journal and consistent limits
-across all dispatchers sharing the account. These are submission limits. Provider per-task
+across all dispatchers sharing the account. The journal also refuses another outstanding
+request for the same repository and issue, even if the brief or base changes. This is a local
+reservation guard, not a replacement for the caller's authoritative issue lease. These are
+submission limits. Provider per-task
 dollars and token counts are unavailable through this integration. There is no API fallback.
 
 Poll one request per outstanding task using its returned ID:
