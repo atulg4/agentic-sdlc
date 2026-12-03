@@ -143,3 +143,58 @@ has gone. If the turn already completed and collection was interrupted, it can c
 from the original checkout. Preserve that checkout until the proposal exists. An
 ambiguous worker state requires reconciliation. Repeated calls never launch a second
 worker for the same run directory. Separate run directories still require issue leases.
+
+## GitHub issue dispatch to Codex Cloud
+
+Forge can submit an approved brief to the Codex GitHub integration and retrieve its report.
+The linked GitHub user must already have Codex access for the target repository. The transport
+uses the existing Forge GitHub client. The GitHub Actions bot and unlinked app accounts have
+not been validated for dispatch. No OpenAI API key or new VM is required.
+
+Preview a request from a trusted dispatcher. The brief is posted to the GitHub issue when
+executed, so it must contain only information suitable for that repository.
+
+```sh
+sdlcctl codex-cloud-dispatch --project OWNER/REPO --issue NUMBER \
+  --head-sha FULL_COMMIT_SHA --brief-file approved-task.txt
+```
+
+Add `--execute --journal /persistent/forge/cloud.sqlite` to submit. Pass
+`--max-active 2 --max-daily 5` to allow two outstanding workers and five submissions per
+rolling 24 hours. Defaults are one and five. Use one persistent journal and consistent limits
+across all dispatchers sharing the account. The journal also refuses another outstanding
+request for the same repository and issue, even if the brief or base changes. This is a local
+reservation guard, not a replacement for the caller's authoritative issue lease. These are
+submission limits. Provider per-task
+dollars and token counts are unavailable through this integration. There is no API fallback.
+
+Poll one request per outstanding task using its returned ID:
+
+```sh
+sdlcctl codex-cloud-status --journal /persistent/forge/cloud.sqlite --request-id REQUEST_ID
+```
+
+The command returns JSON. A submitted or ambiguous request keeps its slot. A restart with
+the same repository, issue, commit and brief reuses its record. After a lost POST response,
+status searches every page of issue comments for the exact request posted by the original
+GitHub user. It does not resend. A known GitHub rejection releases the active slot and
+remains in the rolling dispatch budget. Investigate unresolved reservations on the issue
+before attempting a different request.
+
+A matching Codex reply records the report, issue comment and task link in a `reported_done`
+or `reported_failed` state. **Both retain their active slot.** GitHub issue replies do not
+identify the launching comment. Another worker can echo a public request marker. Verify the
+original input in the provider session or use a trusted provider association that establishes
+the exact trigger comment and task URL. An echoed marker, task link in the reply, matching
+test output, or reaction alone cannot establish this binding. If the original input is
+unavailable, keep the request pending. After independent verification, pass the observed
+`--confirmed-trigger-id ID --confirmed-task-url URL` together to the status command. It
+matches that specific receipt and binds the provider task to only one request. Status exits
+3 while waiting for a report or independent confirmation, 4 for a rejection or confirmed
+failure, and 0 for a confirmed success. If the provider omits the correlation line or its
+task link, inspect the issue manually. Treat the report and any proposed patch as untrusted
+input to independent verification. Publication, review and merge use their existing gates.
+
+A live trial on December 2, 2026 completed a two-test baseline followed by two overlapping
+one-test jobs on a pinned consumer revision. The adapter matched each job to its own provider
+task link and GitHub receipt. The trial used the authenticated GitHub connector as transport.
