@@ -390,7 +390,7 @@ jobs:
           )
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
       - name: Independently review the exact diff as code-reviewer
-        uses: anthropics/claude-code-action@e5812cd75691ca7bbfc57c0ecf4441db3a1ab7dd # v1
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
@@ -422,7 +422,7 @@ jobs:
           echo "sha256=$(sha256sum .agentic-review/review-code-reviewer.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Independently review the exact diff as security-reviewer
         if: contains(steps.roles.outputs.roles, 'security-reviewer')
-        uses: anthropics/claude-code-action@e5812cd75691ca7bbfc57c0ecf4441db3a1ab7dd # v1
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
