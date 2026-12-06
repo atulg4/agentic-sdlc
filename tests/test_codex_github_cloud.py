@@ -1,6 +1,9 @@
 """Subscription issue dispatch must survive retries and distinguish evidence from acceptance."""
 
 import json
+import os
+import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -150,9 +153,9 @@ def test_revised_briefs_cannot_dispatch_concurrently_for_one_issue(tmp_path):
         dispatch(path, revised, gh=gh, max_active=2)
 
     assert (
-        refresh(path, original.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=LINK)[
-            "state"
-        ]
+        refresh(
+            path, original.request_id, gh=gh, confirmed_trigger_id=201, confirmed_task_url=LINK
+        )["state"]
         == "confirmed_done"
     )
     assert dispatch(path, revised, gh=gh, max_active=2)["state"] == "submitted"
@@ -269,3 +272,48 @@ def test_confirmation_requires_independent_pair_and_unique_provider_task(tmp_pat
     )
     with pytest.raises(ValueError, match="already bound"):
         refresh(path, tasks[1].request_id, gh=gh, confirmed_task_url=LINK, confirmed_trigger_id=201)
+
+
+def test_journal_created_private_even_under_normal_umask(tmp_path):
+    path = tmp_path / "runs.db"
+    prior_umask = os.umask(0o022)
+    try:
+        dispatch(path, issue(), gh=GitHub())
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        with sqlite3.connect(path) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE codex_issue_runs SET created=0")
+            for suffix in ("-wal", "-shm"):
+                sidecar = path.with_name(path.name + suffix)
+                assert sidecar.exists()
+                assert stat.S_IMODE(sidecar.stat().st_mode) & 0o077 == 0
+    finally:
+        os.umask(prior_umask)
+
+
+def test_journal_refuses_existing_public_file(tmp_path):
+    path = tmp_path / "runs.db"
+    path.touch(mode=0o644)
+    path.chmod(0o644)
+    gh = GitHub()
+    with pytest.raises(ValueError, match="owner-only"):
+        dispatch(path, issue(), gh=gh)
+    assert not gh.comments
+
+
+def test_journal_refuses_symlink_and_public_sidecar(tmp_path):
+    path = tmp_path / "runs.db"
+    other = tmp_path / "other.db"
+    other.touch(mode=0o600)
+    path.symlink_to(other)
+    gh = GitHub()
+    with pytest.raises(ValueError, match="regular"):
+        dispatch(path, issue(), gh=gh)
+    path.unlink()
+    dispatch(path, issue(), gh=gh)
+    sidecar = path.with_name(path.name + "-wal")
+    sidecar.touch(mode=0o644)
+    sidecar.chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only"):
+        refresh(path, issue().request_id, gh=gh)
