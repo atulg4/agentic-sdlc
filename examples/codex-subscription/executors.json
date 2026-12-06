@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "executors": [
+    {
+      "executorId": "codex-cloud-subscription",
+      "provider": "codex",
+      "adapter": "codex-cloud",
+      "adapterVersion": "1.0.0",
+      "executionType": "subscription-cloud",
+      "authMode": "oauth",
+      "model": "configure-account-supported-model",
+      "modelAlias": "codex",
+      "modelFamily": "codex",
+      "taskClasses": [
+        "triage",
+        "planning",
+        "implementation",
+        "review",
+        "repair"
+      ],
+      "capabilities": [
+        "specify",
+        "plan",
+        "build-context",
+        "edit-code",
+        "edit-docs",
+        "author-tests",
+        "run-commands",
+        "repair",
+        "review-code",
+        "review-security",
+        "review-architecture",
+        "validate-release"
+      ],
+      "toolCapabilities": [
+        "code-edit",
+        "shell",
+        "structured-output"
+      ],
+      "contextWindow": 0,
+      "supportsCloud": true,
+      "available": false,
+      "runtimeStatus": "unavailable",
+      "runtimeStatusReason": "Activation requires a verified provider environment, subscription login, capacity and assurance measurements",
+      "maxConcurrency": 2,
+      "maxRisk": "critical",
+      "qualityLowerBound": 0,
+      "directCostUsd": 0,
+      "shadowCostUsd": 1,
+      "subscriptionMonthlyUsd": 0,
+      "subscriptionCapacityRemaining": 0,
+      "dataResidency": "unspecified",
+      "permittedRepositories": []
+    }
+  ]
+}
