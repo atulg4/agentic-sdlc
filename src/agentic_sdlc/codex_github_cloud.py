@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -60,15 +62,44 @@ class CloudIssue:
         )
 
 
+def _check_private_file(path: Path, *, optional=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Codex journal and sidecars must be regular files without hard links")
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("Codex journal and sidecars must have owner-only permissions")
+
+
 @contextmanager
 def _journal(path: Path, *, create=False):
     if create:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "rwc" if create else "rw"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = path.parent.resolve(strict=True)
+    parent_info = parent.stat()
+    if parent_info.st_uid != os.geteuid() or parent_info.st_mode & 0o022:
+        raise ValueError("Codex journal directory must be owned by the dispatcher and not shared")
+    path = parent / path.name
+    if create:
+        # Create privately before SQLite opens it, without changing process-wide
+        # umask (multiple dispatch threads can share this process).
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+    _check_private_file(path)
+    # SQLite derives rollback/WAL sidecar modes from the private database.
+    # Reject pre-existing unsafe sidecars before SQLite can open them.
+    for suffix in ("-journal", "-wal", "-shm"):
+        _check_private_file(path.with_name(path.name + suffix), optional=True)
     with (
-        closing(
-            sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=15)
-        ) as db,
+        closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=15)) as db,
         db,
     ):
         if create:
