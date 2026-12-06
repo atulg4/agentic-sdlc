@@ -1,0 +1,34 @@
+{
+  "policyVersion": "codex-subscription-only-v1",
+  "allowedProviders": [
+    "codex"
+  ],
+  "allowApiBillingFallback": false,
+  "qualityFloors": {
+    "low": 0.7,
+    "medium": 0.82,
+    "high": 0.9,
+    "critical": 0.95
+  },
+  "preferredModelAliases": {
+    "triage": [
+      "codex"
+    ],
+    "planning": [
+      "codex"
+    ],
+    "implementation": [
+      "codex"
+    ],
+    "review": [
+      "codex"
+    ],
+    "repair": [
+      "codex"
+    ]
+  },
+  "allowedDataResidency": [
+    "unspecified",
+    "us"
+  ]
+}
